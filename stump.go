@@ -57,8 +57,11 @@ func (s *Stump) String() string {
 	return str
 }
 
-// Serialize writes the Stump to the given io.Writer in a binary format
-// compatible with rustreexo. The format is:
+// Serialize writes the Stump to w. Each root occupies 32 bytes, including
+// empty roots. In rustreexo, BitcoinNodeHash uses a tag byte for each root
+// followed by the hash only for populated roots.
+//
+// The format is:
 // - 8 bytes: number of leaves (little-endian uint64)
 // - 8 bytes: number of roots (little-endian uint64)
 // - 32*N bytes: root hashes
