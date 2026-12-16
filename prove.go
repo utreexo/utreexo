@@ -408,13 +408,16 @@ func deTwinHashAndPos(hnp hashAndPos, forestRows uint8) hashAndPos {
 // Verify calculates the root hashes from the passed in proof and delHashes and
 // compares it against the current roots in the pollard.
 func (p *Pollard) Verify(delHashes []Hash, proof Proof, remember bool) error {
-	if len(delHashes) == 0 {
-		return nil
-	}
-
 	if len(delHashes) != len(proof.Targets) {
 		return fmt.Errorf("Pollard.Verify fail. Was given %d targets but got %d hashes",
 			len(proof.Targets), len(delHashes))
+	}
+	if len(delHashes) == 0 {
+		if len(proof.Proof) != 0 {
+			return fmt.Errorf("invalid proof: proof too long, "+
+				"used 0 of %d proof hashes", len(proof.Proof))
+		}
+		return nil
 	}
 
 	_, rootCandidates, err := calculateHashes(p.NumLeaves, delHashes, proof)
@@ -658,6 +661,11 @@ func generateModifyIns(numLeaves uint64, delHashes []Hash, proof Proof) (
 		nextHashes.Append(Parent(provePos, totalRows), modifyNextHash)
 	}
 
+	if proofHashIdx != len(proof.Proof) {
+		return modifyInstruction{}, fmt.Errorf("invalid proof: proof too long, "+
+			"used %d of %d proof hashes", proofHashIdx, len(proof.Proof))
+	}
+
 	nextProves = mergeSortedHashAndPos(nextProves, toProve)
 	for i := range toProve.hashes {
 		toProve.hashes[i] = empty
@@ -781,7 +789,8 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 	// Where all the parent hashes we've calculated in a given row will go to.
 	nextHashes := hashAndPos{make([]uint64, 0, len(proof.Targets)), make([]Hash, 0, len(proof.Targets))}
 
-	undoInf := initUndoInfo(len(proof.Proof))
+	undoCap := min(len(proof.Proof), len(proof.Targets)*int(totalRows+1))
+	undoInf := initUndoInfo(undoCap)
 
 	// toHashAndPos copies the targets so the original isn't mutated.
 	toProve := toHashAndPos(proof.Targets, delHashes)
@@ -949,6 +958,11 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 		}
 	}
 
+	if proofHashIdx != len(proof.Proof) {
+		return ingestInstruction{}, undoInfo{}, nil, fmt.Errorf("invalid proof: "+
+			"proof too long, used %d of %d proof hashes", proofHashIdx, len(proof.Proof))
+	}
+
 	nextProves = mergeSortedHashAndPos(nextProves, toProve)
 	for i := range toProve.hashes {
 		toProve.hashes[i] = empty
@@ -1047,6 +1061,11 @@ func calculateHashes(numLeaves uint64, delHashes []Hash, proof Proof) (hashAndPo
 		// Calculate the next hash.
 		nextHash := getNextHash(provePos, proveHash, sibHash)
 		nextProves.Append(Parent(provePos, totalRows), nextHash)
+	}
+
+	if proofHashIdx != len(proof.Proof) {
+		return hashAndPos{}, nil, fmt.Errorf("invalid proof: proof too long, "+
+			"used %d of %d proof hashes", proofHashIdx, len(proof.Proof))
 	}
 
 	// Add in the targets as well since we need them as well to calculate up

@@ -2626,8 +2626,9 @@ func TestVerifyRejectsMalformedProofs(t *testing.T) {
 		proof Proof
 		valid bool
 	}{
-		// Valid baselines to confirm the top-row guard accepts normal and
-		// promoted leaves.
+		// Valid baselines to confirm the guards accept empty, normal, and
+		// promoted-leaf proofs.
+		{"empty proof", nil, Proof{}, true},
 		{"leaf", []Hash{h(2)}, proof2, true},
 		{"promoted leaf", []Hash{h(0)}, proof0, true},
 		// Position 15 is one past the top root (14), so walking up from it
@@ -2636,10 +2637,16 @@ func TestVerifyRejectsMalformedProofs(t *testing.T) {
 			Proof{Targets: []uint64{15}, Proof: proof2.Proof}, false},
 		{"target far outside the forest", []Hash{h(2)},
 			Proof{Targets: []uint64{100}, Proof: proof2.Proof}, false},
+		// Trailing proof hashes left over after hashing to the roots must be
+		// rejected, including on empty-target proofs.
+		{"unused proof hash", []Hash{h(2)},
+			Proof{Targets: proof2.Targets, Proof: append(slices.Clone(proof2.Proof), Hash{0xff})}, false},
+		{"empty targets with unused proof hash", nil,
+			Proof{Proof: []Hash{{0xff}}}, false},
 	}
 
-	// Run every case through Stump Verify, Pollard.Verify, MapPollard.Verify,
-	// and MapPollard.Modify (using a fresh roots-only MapPollard per call).
+	// Run every case through Stump Verify, Pollard.Verify, and MapPollard
+	// Verify, Ingest, and Modify (using a fresh roots-only MapPollard per call).
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			check := func(what string, err error) {
@@ -2657,6 +2664,7 @@ func TestVerifyRejectsMalformedProofs(t *testing.T) {
 			check("Verify", err)
 			check("Pollard.Verify", pol.Verify(test.dels, test.proof, false))
 			check("MapPollard.Verify", newPollard().Verify(test.dels, test.proof, false))
+			check("MapPollard.Ingest", newPollard().Ingest(test.dels, test.proof))
 			check("MapPollard.Modify", newPollard().Modify(nil, test.dels, test.proof))
 		})
 	}
