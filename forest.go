@@ -1560,15 +1560,18 @@ func (f *Forest) Modify(adds []Leaf, delHashes []Hash, _ Proof) error {
 // persists the block accounting. The caller holds f.mu and has checked
 // recordMode.
 func (f *Forest) modifyInternal(adds []Leaf, delHashes []Hash) error {
-	// Reject unknown deletions before anything is written: a rejected block
-	// leaves the forest untouched, including its generated-leaves claim.
+	// Reject unknown or already-deleted leaves before anything is written: a
+	// rejected block leaves the forest untouched, including its generated-leaves claim.
 	for _, delHash := range delHashes {
-		_, found, err := f.positionMap.Get(delHash)
+		packed, found, err := f.positionMap.Get(delHash)
 		if err != nil {
 			return fmt.Errorf("positionMap.Get: %w", err)
 		}
 		if !found {
 			return fmt.Errorf("delhash %v not found in position map", delHash)
+		}
+		if f.deletedLeafPositions.isSet(unpackPos(packed)) {
+			return fmt.Errorf("delhash %v has already been deleted in the forest", delHash)
 		}
 	}
 
