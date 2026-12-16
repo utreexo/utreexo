@@ -604,12 +604,17 @@ func generateModifyIns(numLeaves uint64, delHashes []Hash, proof Proof) (
 		}
 
 		// Keep incrementing the row if the current position is greater
-		// than the max position on this row.
+		// than the max position on this row. A position greater than the
+		// max position on the top row is outside the forest.
 		//
-		// Cannot error out here because this loop already checks that
-		// row is lower than totalRows.
+		// Cannot error out here because row is at most totalRows.
 		maxPos, _ := maxPositionAtRow(row, totalRows, numLeaves)
 		for provePos > maxPos {
+			if row == totalRows {
+				err := fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", provePos)
+				return modifyInstruction{}, err
+			}
 			row++
 			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
 		}
@@ -810,12 +815,17 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 		}
 
 		// Keep incrementing the row if the current position is greater
-		// than the max position on this row.
+		// than the max position on this row. A position greater than the
+		// max position on the top row is outside the forest.
 		//
-		// Cannot error out here because this loop already checks that
-		// row is lower than totalRows.
+		// Cannot error out here because row is at most totalRows.
 		maxPos, _ := maxPositionAtRow(row, totalRows, numLeaves)
 		for provePos > maxPos {
+			if row == totalRows {
+				err := fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", provePos)
+				return ingestInstruction{}, undoInfo{}, nil, err
+			}
 			row++
 			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
 		}
@@ -992,12 +1002,17 @@ func calculateHashes(numLeaves uint64, delHashes []Hash, proof Proof) (hashAndPo
 		}
 
 		// Keep incrementing the row if the current position is greater
-		// than the max position on this row.
+		// than the max position on this row. A position greater than the
+		// max position on the top row is outside the forest.
 		//
-		// Cannot error out here because this loop already checks that
-		// row is lower than totalRows.
+		// Cannot error out here because row is at most totalRows.
 		maxPos, _ := maxPositionAtRow(row, totalRows, numLeaves)
 		for provePos > maxPos {
+			if row == totalRows {
+				err := fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", provePos)
+				return hashAndPos{}, nil, err
+			}
 			row++
 			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
 		}

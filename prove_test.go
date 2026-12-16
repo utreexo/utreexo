@@ -2573,3 +2573,91 @@ func verifyCachingIsOptimal(maxMem int, durations [][]int32, cacheSchedules [][]
 
 	return nil
 }
+
+// TestVerifyRejectsMalformedProofs checks that Verify, Pollard.Verify,
+// MapPollard.Verify, and MapPollard.Modify accept valid proofs and reject
+// malformed ones.
+//
+// The test accumulator starts with 8 leaves and deletes leaf 1, promoting
+// leaf 0 to row 1 (position 8). In this 3-row forest the top root is at
+// position 14, so any target >= 15 is outside the forest:
+//
+//	14
+//	|---------------\
+//	12              13
+//	|-------\       |-------\
+//	08*     09      10      11
+//	        |---\   |---\   |---\
+//	        02  03  04  05  06  07
+func TestVerifyRejectsMalformedProofs(t *testing.T) {
+	// Setup: build an 8-leaf full MapPollard and delete leaf 1 so leaf 0
+	// promotes up a row, then mirror the same state into a Stump and Pollard.
+	leaves := make([]Leaf, 8)
+	for i := range leaves {
+		leaves[i] = Leaf{Hash: Hash{byte(i + 1)}}
+	}
+	h := func(i int) Hash { return leaves[i].Hash }
+
+	full := NewMapPollard(true)
+	require.NoError(t, full.Modify(leaves, nil, Proof{}))
+	proof1, err := full.Prove([]Hash{h(1)})
+	require.NoError(t, err)
+	require.NoError(t, full.Modify(nil, []Hash{h(1)}, proof1))
+	stump := Stump{Roots: full.GetRoots(), NumLeaves: full.GetNumLeaves()}
+
+	pol := NewAccumulator()
+	require.NoError(t, pol.Modify(leaves, nil, Proof{}))
+	require.NoError(t, pol.Modify(nil, []Hash{h(1)}, proof1))
+
+	// Generate valid baseline proofs for a bottom-row leaf (2) and the
+	// promoted leaf (0). Malformed cases reuse these sibling hashes with
+	// tampered targets so only the target check is under test.
+	prove := func(hashes ...Hash) Proof {
+		proof, err := full.Prove(hashes)
+		require.NoError(t, err)
+		return proof
+	}
+	proof0 := prove(h(0))
+	proof2 := prove(h(2))
+
+	tests := []struct {
+		name  string
+		dels  []Hash
+		proof Proof
+		valid bool
+	}{
+		// Valid baselines to confirm the top-row guard accepts normal and
+		// promoted leaves.
+		{"leaf", []Hash{h(2)}, proof2, true},
+		{"promoted leaf", []Hash{h(0)}, proof0, true},
+		// Position 15 is one past the top root (14), so walking up from it
+		// never reaches a root.
+		{"target past the last leaf", []Hash{h(2)},
+			Proof{Targets: []uint64{15}, Proof: proof2.Proof}, false},
+		{"target far outside the forest", []Hash{h(2)},
+			Proof{Targets: []uint64{100}, Proof: proof2.Proof}, false},
+	}
+
+	// Run every case through Stump Verify, Pollard.Verify, MapPollard.Verify,
+	// and MapPollard.Modify (using a fresh roots-only MapPollard per call).
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			check := func(what string, err error) {
+				if test.valid {
+					require.NoError(t, err, what)
+				} else {
+					require.Error(t, err, what)
+				}
+			}
+			newPollard := func() *MapPollard {
+				p := NewMapPollardFromRoots(stump.Roots, stump.NumLeaves)
+				return &p
+			}
+			_, err := Verify(stump, test.dels, test.proof)
+			check("Verify", err)
+			check("Pollard.Verify", pol.Verify(test.dels, test.proof, false))
+			check("MapPollard.Verify", newPollard().Verify(test.dels, test.proof, false))
+			check("MapPollard.Modify", newPollard().Modify(nil, test.dels, test.proof))
+		})
+	}
+}
