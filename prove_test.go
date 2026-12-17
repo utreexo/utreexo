@@ -2619,30 +2619,65 @@ func TestVerifyRejectsMalformedProofs(t *testing.T) {
 	}
 	proof0 := prove(h(0))
 	proof2 := prove(h(2))
+	proof23 := prove(h(2), h(3))
+	h23 := parentHash(h(2), h(3))
+	h45 := parentHash(h(4), h(5))
+	h67 := parentHash(h(6), h(7))
+	h4567 := parentHash(h45, h67)
 
 	tests := []struct {
-		name  string
-		dels  []Hash
-		proof Proof
-		valid bool
+		name    string
+		dels    []Hash
+		proof   Proof
+		wantErr string
 	}{
 		// Valid baselines to confirm the guards accept empty, normal, and
 		// promoted-leaf proofs.
-		{"empty proof", nil, Proof{}, true},
-		{"leaf", []Hash{h(2)}, proof2, true},
-		{"promoted leaf", []Hash{h(0)}, proof0, true},
+		{"empty proof", nil, Proof{}, ""},
+		{"leaf", []Hash{h(2)}, proof2, ""},
+		{"promoted leaf", []Hash{h(0)}, proof0, ""},
 		// Position 15 is one past the top root (14), so walking up from it
 		// never reaches a root.
 		{"target past the last leaf", []Hash{h(2)},
-			Proof{Targets: []uint64{15}, Proof: proof2.Proof}, false},
+			Proof{Targets: []uint64{15}, Proof: proof2.Proof}, "is not a node in the accumulator"},
 		{"target far outside the forest", []Hash{h(2)},
-			Proof{Targets: []uint64{100}, Proof: proof2.Proof}, false},
+			Proof{Targets: []uint64{100}, Proof: proof2.Proof}, "is not a node in the accumulator"},
 		// Trailing proof hashes left over after hashing to the roots must be
 		// rejected, including on empty-target proofs.
 		{"unused proof hash", []Hash{h(2)},
-			Proof{Targets: proof2.Targets, Proof: append(slices.Clone(proof2.Proof), Hash{0xff})}, false},
+			Proof{Targets: proof2.Targets, Proof: append(slices.Clone(proof2.Proof), Hash{0xff})}, "proof too long"},
 		{"empty targets with unused proof hash", nil,
-			Proof{Proof: []Hash{{0xff}}}, false},
+			Proof{Proof: []Hash{{0xff}}}, "proof too long"},
+		// Target 8 names a 9th leaf in defaultForestRows (only 8 exist),
+		// which collides with promoted leaf 0 after translation.
+		{"target that names no node", []Hash{h(0)},
+			Proof{Targets: []uint64{8}, Proof: proof0.Proof}, "is not a node in the accumulator"},
+		// Both hashes claim position 3. rightSib(3) == 3, so the duplicate
+		// looks like a sibling.
+		{"duplicate target", []Hash{h(3), h(2)},
+			Proof{Targets: []uint64{3, 3}, Proof: proof23.Proof}, "duplicate target"},
+		// Leaf 0 claimed at the parent of leaf 2 (internal position 9).
+		{"target and its ancestor", []Hash{h(2), h(0)},
+			Proof{Targets: []uint64{2, Parent(2, defaultForestRows)}, Proof: []Hash{h(3), h4567}}, "overlapping target at position 9"},
+		// Target 4 and its even parent (internal position 10).
+		{"target and its even ancestor", []Hash{h(4), h(0)},
+			Proof{
+				Targets: []uint64{4, Parent(4, defaultForestRows)},
+				Proof:   []Hash{h(5), h67, h23},
+			}, "overlapping target at position 10"},
+		// Position 11 is both a target (right sibling of internal node 10)
+		// and the parent computed from leaf 6.
+		{"ancestor colliding with right sibling target", []Hash{h(6), h45, h23},
+			Proof{
+				Targets: []uint64{6, Parent(4, defaultForestRows), Parent(6, defaultForestRows)},
+				Proof:   []Hash{h(7), h(0)},
+			}, "overlapping target at position 11"},
+		// Target 2 together with the top root (internal position 14).
+		{"target and root ancestor", []Hash{h(2), stump.Roots[0]},
+			Proof{
+				Targets: []uint64{2, Parent(Parent(Parent(2, defaultForestRows), defaultForestRows), defaultForestRows)},
+				Proof:   proof2.Proof,
+			}, "overlapping target at position 14"},
 	}
 
 	// Run every case through Stump Verify, Pollard.Verify, and MapPollard
@@ -2650,10 +2685,10 @@ func TestVerifyRejectsMalformedProofs(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			check := func(what string, err error) {
-				if test.valid {
+				if test.wantErr == "" {
 					require.NoError(t, err, what)
 				} else {
-					require.Error(t, err, what)
+					require.ErrorContains(t, err, test.wantErr, what)
 				}
 			}
 			newPollard := func() *MapPollard {
@@ -2665,7 +2700,103 @@ func TestVerifyRejectsMalformedProofs(t *testing.T) {
 			check("Pollard.Verify", pol.Verify(test.dels, test.proof, false))
 			check("MapPollard.Verify", newPollard().Verify(test.dels, test.proof, false))
 			check("MapPollard.Ingest", newPollard().Ingest(test.dels, test.proof))
-			check("MapPollard.Modify", newPollard().Modify(nil, test.dels, test.proof))
+			mp := newPollard()
+			err = mp.Modify(nil, test.dels, test.proof)
+			check("MapPollard.Modify", err)
+			// Rejected Modify calls must leave the roots and leaf count untouched.
+			if test.wantErr != "" {
+				require.Equal(t, stump.Roots, mp.GetRoots())
+				require.Equal(t, stump.NumLeaves, mp.GetNumLeaves())
+			}
+		})
+	}
+}
+
+// TestMapPollardRejectsNonCanonicalModify verifies that rejecting a
+// non-canonical proof leaves a full MapPollard intact so a subsequent canonical
+// modification still succeeds and matches a clean reference pollard.
+func TestMapPollardRejectsNonCanonicalModify(t *testing.T) {
+	// Setup helper: build a fresh 8-leaf full MapPollard, delete leaf 1 so
+	// leaf 0 promotes to position 8, and generate valid proofs for {3,2} and {2,0}.
+	leaves := make([]Leaf, 8)
+	for i := range leaves {
+		leaves[i] = Leaf{Hash: Hash{byte(i + 1)}, Remember: true}
+	}
+	h := func(i int) Hash { return leaves[i].Hash }
+
+	setup := func() (MapPollard, Proof, Proof) {
+		mp := NewMapPollard(true)
+		require.NoError(t, mp.Modify(leaves, nil, Proof{}))
+		proof1, err := mp.Prove([]Hash{h(1)})
+		require.NoError(t, err)
+		require.NoError(t, mp.Modify(nil, []Hash{h(1)}, proof1))
+		proof23, err := mp.Prove([]Hash{h(3), h(2)})
+		require.NoError(t, err)
+		proof20, err := mp.Prove([]Hash{h(2), h(0)})
+		require.NoError(t, err)
+		return mp, proof23, proof20
+	}
+
+	// Each case pairs a non-canonical proof with its canonical equivalent.
+	h4567 := parentHash(parentHash(h(4), h(5)), parentHash(h(6), h(7)))
+	cases := []struct {
+		name      string
+		dels      []Hash
+		malformed func(proof23, proof20 Proof) Proof
+		canonical func(proof23, proof20 Proof) Proof
+		wantErr   string
+		surviving []Hash
+	}{
+		{
+			name: "duplicate target",
+			dels: []Hash{h(3), h(2)},
+			malformed: func(proof23, _ Proof) Proof {
+				return Proof{Targets: []uint64{3, 3}, Proof: proof23.Proof}
+			},
+			canonical: func(proof23, _ Proof) Proof { return proof23 },
+			wantErr:   "duplicate target",
+			surviving: []Hash{h(0), h(4), h(5), h(6), h(7)},
+		},
+		{
+			name: "target and its ancestor",
+			dels: []Hash{h(2), h(0)},
+			malformed: func(_, _ Proof) Proof {
+				return Proof{
+					Targets: []uint64{2, Parent(2, defaultForestRows)},
+					Proof:   []Hash{h(3), h4567},
+				}
+			},
+			canonical: func(_, proof20 Proof) Proof { return proof20 },
+			wantErr:   "overlapping target at position 9",
+			surviving: []Hash{h(3), h(4), h(5), h(6), h(7)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp, proof23, proof20 := setup()
+			want, wantP23, wantP20 := setup()
+
+			// All three entrypoints must reject the non-canonical proof.
+			bad := tc.malformed(proof23, proof20)
+			require.ErrorContains(t, mp.Verify(tc.dels, bad, true), tc.wantErr)
+			require.ErrorContains(t, mp.Ingest(tc.dels, bad), tc.wantErr)
+			require.ErrorContains(t, mp.Modify(nil, tc.dels, bad), tc.wantErr)
+			require.Equal(t, want.Nodes.Length(), mp.Nodes.Length())
+
+			// Applying the canonical proof afterwards must yield the same
+			// roots, node count, and provable surviving leaves as a clean pollard.
+			require.NoError(t, mp.Modify(nil, tc.dels, tc.canonical(proof23, proof20)))
+			require.NoError(t, want.Modify(nil, tc.dels, tc.canonical(wantP23, wantP20)))
+			require.Equal(t, want.GetRoots(), mp.GetRoots())
+			require.Equal(t, want.Nodes.Length(), mp.Nodes.Length())
+			for _, surviving := range tc.surviving {
+				gotProof, err := mp.Prove([]Hash{surviving})
+				require.NoError(t, err)
+				wantProof, err := want.Prove([]Hash{surviving})
+				require.NoError(t, err)
+				require.Equal(t, wantProof, gotProof)
+			}
 		})
 	}
 }
