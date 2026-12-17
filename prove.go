@@ -629,6 +629,11 @@ func (m *modifyInstruction) String() string {
 func generateModifyIns(numLeaves uint64, delHashes []Hash, proof Proof) (
 	modifyInstruction, error) {
 
+	if len(delHashes) != len(proof.Targets) {
+		return modifyInstruction{}, fmt.Errorf("invalid proof: got %d hashes "+
+			"for %d targets", len(delHashes), len(proof.Targets))
+	}
+
 	totalRows := TreeRows(numLeaves)
 
 	// toHashAndPos copies the targets so the original isn't mutated.
@@ -841,6 +846,11 @@ func (ins *ingestInstruction) String() string {
 func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) (
 	ingestInstruction, undoInfo, []Hash, error) {
 
+	if len(delHashes) != len(proof.Targets) {
+		return ingestInstruction{}, undoInfo{}, nil, fmt.Errorf("invalid proof: "+
+			"got %d hashes for %d targets", len(delHashes), len(proof.Targets))
+	}
+
 	totalRows := TreeRows(numLeaves)
 
 	// toHashAndPos copies the targets so the original isn't mutated.
@@ -1045,13 +1055,17 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 // hashes of the roots and the nodes used to calculate the roots after the
 // deletion of the targets.
 func calculateHashes(numLeaves uint64, delHashes []Hash, proof Proof) (hashAndPos, []Hash, error) {
-	totalRows := TreeRows(numLeaves)
-
 	// These are the leaves to be proven. Each represent a position and the
 	// hash of a leaf.
 	if delHashes == nil {
 		delHashes = make([]Hash, len(proof.Targets))
+	} else if len(delHashes) != len(proof.Targets) {
+		return hashAndPos{}, nil, fmt.Errorf("invalid proof: got %d hashes "+
+			"for %d targets", len(delHashes), len(proof.Targets))
 	}
+
+	totalRows := TreeRows(numLeaves)
+
 	// toHashAndPos copies the targets so the original isn't mutated.
 	toProve := toHashAndPos(proof.Targets, delHashes)
 	if err := validateAndTranslateTargets(toProve.positions, numLeaves, totalRows); err != nil {

@@ -2800,3 +2800,87 @@ func TestMapPollardRejectsNonCanonicalModify(t *testing.T) {
 		})
 	}
 }
+
+// TestProofDelHashesTargetsLengthMismatch checks that MapPollard.Verify,
+// MapPollard.Modify, MapPollard.Ingest, Pollard.Verify, and Stump Verify all
+// reject proofs whose target count disagrees with len(delHashes) without
+// panicking or silently ignoring trailing hashes.
+func TestProofDelHashesTargetsLengthMismatch(t *testing.T) {
+	t.Parallel()
+
+	// Setup: build an 8-leaf MapPollard and Pollard and generate valid
+	// 1-target and 2-target proofs to pair with mismatched delHashes slices.
+	mp := NewMapPollard(true)
+	pol := NewAccumulator()
+	leaves := make([]Leaf, 8)
+	hashes := make([]Hash, 8)
+	for i := range leaves {
+		hashes[i] = Hash{byte(i + 1)}
+		leaves[i] = Leaf{Hash: hashes[i], Remember: true}
+	}
+	require.NoError(t, mp.Modify(leaves, nil, Proof{}))
+	require.NoError(t, pol.Modify(leaves, nil, Proof{}))
+
+	pOne, err := mp.Prove([]Hash{hashes[2]})
+	require.NoError(t, err)
+	pTwo, err := mp.Prove([]Hash{hashes[2], hashes[3]})
+	require.NoError(t, err)
+	bogus := Hash{0xde, 0xad}
+
+	// Pair valid proofs with 0 hashes, too few hashes, and an extra trailing hash.
+	cases := []struct {
+		name  string
+		dels  []Hash
+		proof Proof
+	}{
+		{
+			name:  "empty hashes with non-empty targets",
+			dels:  nil,
+			proof: pOne,
+		},
+		{
+			name:  "fewer hashes than targets",
+			dels:  []Hash{hashes[2]},
+			proof: pTwo,
+		},
+		{
+			name:  "more hashes than targets",
+			dels:  []Hash{hashes[2], bogus},
+			proof: pOne,
+		},
+	}
+
+	// Verify every verifier and mutator rejects the length mismatch cleanly.
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stump := Stump{Roots: mp.GetRoots(), NumLeaves: mp.GetNumLeaves()}
+			_, err := Verify(stump, tc.dels, tc.proof)
+			require.ErrorContains(t, err, "targets")
+
+			require.ErrorContains(t, pol.Verify(tc.dels, tc.proof, false), "targets")
+			require.ErrorContains(t, mp.Verify(tc.dels, tc.proof, false), "targets")
+
+			mpCopy := NewMapPollardFromRoots(mp.GetRoots(), mp.GetNumLeaves())
+			require.ErrorContains(t, mpCopy.Ingest(tc.dels, tc.proof), "targets")
+			require.ErrorContains(t, mpCopy.Modify(nil, tc.dels, tc.proof), "targets")
+
+			mpFull := NewMapPollard(true)
+			require.NoError(t, mpFull.Modify(leaves, nil, Proof{}))
+			require.ErrorContains(t, mpFull.Modify(nil, tc.dels, tc.proof), "targets")
+		})
+	}
+
+	// Test calculateHashes directly, since Verify and Pollard.Verify reject
+	// length mismatches before calling it.
+	t.Run("calculateHashes direct", func(t *testing.T) {
+		_, _, err := calculateHashes(mp.GetNumLeaves(), []Hash{}, pOne)
+		require.ErrorContains(t, err, "got 0 hashes for 1 targets")
+		_, _, err = calculateHashes(mp.GetNumLeaves(), []Hash{hashes[2]}, pTwo)
+		require.ErrorContains(t, err, "got 1 hashes for 2 targets")
+		_, _, err = calculateHashes(mp.GetNumLeaves(), []Hash{hashes[2], bogus}, pOne)
+		require.ErrorContains(t, err, "got 2 hashes for 1 targets")
+		// nil delHashes is reserved for post-deletion root calculation.
+		_, _, err = calculateHashes(mp.GetNumLeaves(), nil, pOne)
+		require.NoError(t, err)
+	})
+}
