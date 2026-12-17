@@ -35,6 +35,38 @@ type Proof struct {
 	Proof []Hash
 }
 
+// IsCanonical reports whether p is canonically formed for an accumulator with
+// numLeaves leaves: every target names a distinct node in the accumulator with
+// no target an ancestor of another, no proof hash is empty, and the proof hash
+// count equals the exact number of sibling positions required by
+// ProofPositions for the targets at TreeRows(numLeaves). Targets may be in any
+// order (such as block deletion order) and p is not mutated.
+func (p Proof) IsCanonical(numLeaves uint64) bool {
+	treeRows := TreeRows(numLeaves)
+	if treeRows > defaultForestRows {
+		return false
+	}
+	if len(p.Targets) == 0 {
+		return len(p.Proof) == 0
+	}
+	for _, h := range p.Proof {
+		if h == empty {
+			return false
+		}
+	}
+
+	targets := copySortedFunc(p.Targets, uint64Cmp)
+	if err := validateAndTranslateTargets(targets, numLeaves, treeRows); err != nil {
+		return false
+	}
+
+	_, proofCount, err := validatedProofPositions(targets, numLeaves, treeRows, false)
+	if err != nil {
+		return false
+	}
+	return len(p.Proof) == proofCount
+}
+
 // String returns a string of the proof. Useful for debugging.
 func (p *Proof) String() string {
 	s := fmt.Sprintf("%d targets: ", len(p.Targets))

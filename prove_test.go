@@ -2,6 +2,7 @@ package utreexo
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"slices"
@@ -2883,6 +2884,181 @@ func TestProofDelHashesTargetsLengthMismatch(t *testing.T) {
 		_, _, err = calculateHashes(mp.GetNumLeaves(), nil, pOne)
 		require.NoError(t, err)
 	})
+}
+
+// TestProofIsCanonical verifies that Proof.IsCanonical accepts canonical proofs
+// produced by Forest, MapPollard, and Pollard (including promoted leaves and
+// unsorted targets) and rejects empty hashes, wrong hash counts, and malformed
+// targets.
+func TestProofIsCanonical(t *testing.T) {
+	// Empty proof edge cases.
+	require.True(t, Proof{}.IsCanonical(0))
+	require.True(t, Proof{}.IsCanonical(10))
+	require.False(t, Proof{Proof: []Hash{{1}}}.IsCanonical(0))
+	require.False(t, Proof{Proof: []Hash{{1}}}.IsCanonical(10))
+	require.False(t, Proof{Targets: []uint64{0}}.IsCanonical(0))
+	require.True(t, Proof{Targets: []uint64{0}}.IsCanonical(1))
+	require.False(t, Proof{Targets: []uint64{0}, Proof: []Hash{{1}}}.IsCanonical(1))
+	require.False(t, Proof{Targets: []uint64{0, 1, Parent(0, defaultForestRows)}}.IsCanonical(2))
+	require.False(t, Proof{}.IsCanonical(math.MaxUint64))
+	require.False(t, Proof{Targets: []uint64{0}}.IsCanonical(1<<defaultForestRows))
+	topRoot, err := ParentMany(0, defaultForestRows, defaultForestRows)
+	require.NoError(t, err)
+	require.True(t, Proof{Targets: []uint64{topRoot}}.IsCanonical(1<<defaultForestRows))
+
+	// Build an 8-leaf accumulator and delete leaf 1 so leaf 0 promotes to
+	// Parent(0, defaultForestRows).
+	leaves := make([]Leaf, 8)
+	for i := range leaves {
+		leaves[i] = Leaf{Hash: Hash{byte(i + 1)}}
+	}
+	h := func(i int) Hash { return leaves[i].Hash }
+
+	mp := NewMapPollard(true)
+	pol := NewAccumulator()
+	forest, err := OpenForest(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, forest.Close([32]byte{})) }()
+
+	require.NoError(t, mp.Modify(leaves, nil, Proof{}))
+	require.NoError(t, pol.Modify(leaves, nil, Proof{}))
+	require.NoError(t, forest.Modify(leaves, nil, Proof{}))
+
+	p1, err := mp.Prove([]Hash{h(1)})
+	require.NoError(t, err)
+	require.True(t, p1.IsCanonical(8))
+	require.NoError(t, mp.Modify(nil, []Hash{h(1)}, p1))
+	require.NoError(t, pol.Modify(nil, []Hash{h(1)}, p1))
+	require.NoError(t, forest.Modify(nil, []Hash{h(1)}, p1))
+
+	// Check every accumulator's Prove on promoted leaf and unsorted multi-target.
+	delSets := [][]Hash{
+		{h(0)},
+		{h(2)},
+		{h(7), h(2), h(0)},
+		{h(6), h(5), h(4), h(3), h(2), h(0)},
+	}
+	for _, dels := range delSets {
+		mpProof, err := mp.Prove(dels)
+		require.NoError(t, err)
+		polProof, err := pol.Prove(dels)
+		require.NoError(t, err)
+		fProof, err := forest.Prove(dels)
+		require.NoError(t, err)
+
+		origTargets := slices.Clone(mpProof.Targets)
+		require.True(t, mpProof.IsCanonical(8))
+		require.Equal(t, origTargets, mpProof.Targets, "IsCanonical must not mutate Targets")
+		require.True(t, polProof.IsCanonical(8))
+		require.True(t, fProof.IsCanonical(8))
+	}
+
+	// Construct an empty-hash proof for leaf 0 at row 0 (claiming sibling 1 is
+	// empty instead of using leaf 0's promoted position). Stump.Update accepts
+	// this because parentHash(h(0), empty) == h(0), but IsCanonical MUST reject
+	// it because of the empty sibling hash.
+	promotedProof, err := mp.Prove([]Hash{h(0)})
+	require.NoError(t, err)
+	emptySibProof := Proof{
+		Targets: []uint64{0},
+		Proof:   append([]Hash{empty}, promotedProof.Proof...),
+	}
+	stump := Stump{Roots: mp.GetRoots(), NumLeaves: mp.GetNumLeaves()}
+	_, err = stump.Update([]Hash{h(0)}, nil, emptySibProof)
+	require.NoError(t, err, "expected Stump.Update to accept empty-sibling proof")
+	require.False(t, emptySibProof.IsCanonical(8), "IsCanonical must reject empty sibling hash")
+
+	// Additional negative cases.
+	p2, err := mp.Prove([]Hash{h(2)})
+	require.NoError(t, err)
+	h4567 := parentHash(parentHash(h(4), h(5)), parentHash(h(6), h(7)))
+
+	badCases := []struct {
+		name  string
+		proof Proof
+	}{
+		{
+			name:  "extra proof hash",
+			proof: Proof{Targets: p2.Targets, Proof: append(slices.Clone(p2.Proof), Hash{0xff})},
+		},
+		{
+			name:  "missing proof hash",
+			proof: Proof{Targets: p2.Targets, Proof: p2.Proof[:len(p2.Proof)-1]},
+		},
+		{
+			name:  "empty hash in proof",
+			proof: Proof{Targets: p2.Targets, Proof: []Hash{empty, p2.Proof[1], p2.Proof[2]}},
+		},
+		{
+			name:  "empty hash at non-zero index",
+			proof: Proof{Targets: p2.Targets, Proof: []Hash{p2.Proof[0], empty, p2.Proof[2]}},
+		},
+		{
+			name:  "target out of range",
+			proof: Proof{Targets: []uint64{8}, Proof: promotedProof.Proof},
+		},
+		{
+			name:  "target math.MaxUint64",
+			proof: Proof{Targets: []uint64{math.MaxUint64}, Proof: promotedProof.Proof},
+		},
+		{
+			name:  "duplicate target",
+			proof: Proof{Targets: []uint64{3, 3}, Proof: []Hash{h(0), h4567}},
+		},
+		{
+			name:  "unsorted duplicate target",
+			proof: Proof{Targets: []uint64{3, 2, 3}, Proof: []Hash{h(0), h4567}},
+		},
+		{
+			name:  "target and ancestor",
+			proof: Proof{Targets: []uint64{2, Parent(2, defaultForestRows)}, Proof: []Hash{h(3), h4567}},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.False(t, tc.proof.IsCanonical(8))
+		})
+	}
+	// Non-power-of-two forest: row-1 target above leaf 4 does not exist when numLeaves == 5.
+	require.False(t, Proof{Targets: []uint64{Parent(4, defaultForestRows)}}.IsCanonical(5))
+}
+
+// TestProofIsCanonicalMultiBlock runs a simulated multi-block chain across
+// Forest, MapPollard, and Pollard, checking that every generated proof is
+// canonical under Proof.IsCanonical.
+func TestProofIsCanonicalMultiBlock(t *testing.T) {
+	// Setup: open matching MapPollard, Pollard, and Forest accumulators.
+	sc := newSimChainWithSeed(0x0f, 42)
+	mp := NewMapPollard(true)
+	pol := NewAccumulator()
+	forest, err := OpenForest(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, forest.Close([32]byte{})) }()
+
+	// Run 40 simulated blocks: assert Proof.IsCanonical on every generated
+	// proof and apply each block to all three accumulators.
+	for blk := 0; blk < 40; blk++ {
+		adds, _, dels := sc.NextBlock(uint32(blk % 17))
+
+		// Every accumulator's Prove must satisfy IsCanonical and stay in sync.
+		numLeaves := mp.GetNumLeaves()
+		mpProof, err := mp.Prove(dels)
+		require.NoError(t, err)
+		polProof, err := pol.Prove(dels)
+		require.NoError(t, err)
+		fProof, err := forest.Prove(dels)
+		require.NoError(t, err)
+
+		require.True(t, mpProof.IsCanonical(numLeaves), "blk %d MapPollard", blk)
+		require.True(t, polProof.IsCanonical(numLeaves), "blk %d Pollard", blk)
+		require.True(t, fProof.IsCanonical(numLeaves), "blk %d Forest", blk)
+
+		require.NoError(t, mp.Modify(adds, dels, mpProof))
+		require.NoError(t, pol.Modify(adds, dels, polProof))
+		require.NoError(t, forest.Modify(adds, dels, fProof))
+		require.Equal(t, mp.GetRoots(), forest.GetRoots())
+		require.Equal(t, mp.GetRoots(), pol.GetRoots())
+	}
 }
 
 // TestValidatedProofPositionsMatchesProofPositions verifies that
