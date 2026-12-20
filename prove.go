@@ -556,6 +556,87 @@ func validateAndTranslateTargets(positions []uint64, numLeaves uint64, totalRows
 	return nil
 }
 
+// validatedProofPositions walks a sorted slice of validated, translated
+// targets in totalRows space using getNextPos and returns an error if any
+// target overlaps with an ancestor target. When collect is true it returns the
+// required sibling positions. When collect is false it only returns their
+// count without allocating the positions slice.
+func validatedProofPositions(targets []uint64, numLeaves uint64, totalRows uint8,
+	collect bool) ([]uint64, int, error) {
+
+	if len(targets) == 0 {
+		return nil, 0, nil
+	}
+
+	// At most len(targets) parent positions are live in nextProves at once.
+	// Compacting once len(targets) entries are consumed bounds nextProves to
+	// 2*len(targets) with a single allocation.
+	nextProves := make([]uint64, 0, len(targets)*2)
+	var proofPositions []uint64
+	if collect {
+		estPerTarget := int(totalRows) + 1
+		if nBits := bits.Len(uint(len(targets))); nBits > 2 && estPerTarget > nBits-2 {
+			estPerTarget -= nBits - 2
+		}
+		proofPositions = make([]uint64, 0, len(targets)*estPerTarget)
+	}
+	proofCount := 0
+	targetsIdx := 0
+	nextProvesIdx := 0
+
+	maxPos, _ := maxPositionAtRow(0, totalRows, numLeaves)
+	for row := uint8(0); row <= totalRows; {
+		if nextProvesIdx >= len(targets) {
+			n := copy(nextProves, nextProves[nextProvesIdx:])
+			nextProves = nextProves[:n]
+			nextProvesIdx = 0
+		}
+
+		pos, idx, sibIdx, collision := getNextPos(targets, nextProves, targetsIdx, nextProvesIdx)
+		if idx == -1 {
+			break
+		}
+		if collision {
+			return nil, 0, fmt.Errorf("invalid proof: overlapping target at position %d", pos)
+		}
+		if idx == 0 {
+			targetsIdx++
+		} else {
+			nextProvesIdx++
+		}
+
+		for pos > maxPos {
+			if row == totalRows {
+				return nil, 0, fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", pos)
+			}
+			row++
+			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
+		}
+
+		if isRootPositionOnRow(pos, numLeaves, row) {
+			continue
+		}
+
+		if sibIdx != -1 {
+			if sibIdx == 0 {
+				targetsIdx++
+			} else {
+				nextProvesIdx++
+			}
+		} else {
+			if collect {
+				proofPositions = append(proofPositions, sibling(pos))
+			}
+			proofCount++
+		}
+
+		nextProves = append(nextProves, Parent(pos, totalRows))
+	}
+
+	return proofPositions, proofCount, nil
+}
+
 // getNextPos returns the next position in the given slices along with the
 // index of the slice, the index of the sibling slice (if there's a sibling),
 // and whether two entries collided at the same position (which happens if a

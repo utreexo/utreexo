@@ -2884,3 +2884,62 @@ func TestProofDelHashesTargetsLengthMismatch(t *testing.T) {
 		require.NoError(t, err)
 	})
 }
+
+// TestValidatedProofPositionsMatchesProofPositions verifies that
+// validateAndTranslateTargets + validatedProofPositions produce the exact same
+// sibling positions as translatePositions + ProofPositions across simulated
+// multi-block forests with promoted leaves and non-power-of-two leaf counts.
+func TestValidatedProofPositionsMatchesProofPositions(t *testing.T) {
+	t.Parallel()
+
+	// Setup: drive a full MapPollard through 60 simulated add/delete blocks so
+	// leaves promote to varied rows and numLeaves hits many bit patterns.
+	sc := newSimChainWithSeed(0x0f, 99)
+	mp := NewMapPollard(true)
+
+	for blk := 0; blk < 60; blk++ {
+		adds, _, dels := sc.NextBlock(uint32(blk%15) + 1)
+
+		// Compare validatedProofPositions against ProofPositions on this block's targets.
+		proof, err := mp.Prove(dels)
+		require.NoError(t, err)
+		numLeaves := mp.GetNumLeaves()
+		treeRows := TreeRows(numLeaves)
+
+		gotTargets := copySortedFunc(proof.Targets, uint64Cmp)
+		require.NoError(t, validateAndTranslateTargets(gotTargets, numLeaves, treeRows))
+		gotPositions, gotCount, err := validatedProofPositions(gotTargets, numLeaves, treeRows, true)
+		require.NoError(t, err)
+		require.Equal(t, len(gotPositions), gotCount)
+
+		nilPositions, gotCountNoCollect, err := validatedProofPositions(gotTargets, numLeaves, treeRows, false)
+		require.NoError(t, err)
+		require.Nil(t, nilPositions)
+		require.Equal(t, gotCount, gotCountNoCollect)
+
+		wantTargets := copySortedFunc(proof.Targets, uint64Cmp)
+		if treeRows != defaultForestRows {
+			wantTargets = translatePositions(wantTargets, defaultForestRows, treeRows)
+		}
+		wantPositions, _ := ProofPositions(wantTargets, numLeaves, treeRows)
+		if len(wantPositions) == 0 {
+			require.Empty(t, gotPositions)
+		} else {
+			require.Equal(t, wantPositions, gotPositions)
+		}
+
+		require.NoError(t, mp.Modify(adds, dels, proof))
+	}
+
+	// Explicit 1-leaf edge case (treeRows == 0).
+	gotPositions, gotCount, err := validatedProofPositions([]uint64{0}, 1, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, 0, gotCount)
+	require.Empty(t, gotPositions)
+	nilPositions, gotCountNoCollect, err := validatedProofPositions([]uint64{0}, 1, 0, false)
+	require.NoError(t, err)
+	require.Nil(t, nilPositions)
+	require.Equal(t, 0, gotCountNoCollect)
+	wantPositions, _ := ProofPositions([]uint64{0}, 1, 0)
+	require.Empty(t, wantPositions)
+}

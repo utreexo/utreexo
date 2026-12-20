@@ -1628,3 +1628,121 @@ func TestSerializeSize(t *testing.T) {
 	}
 
 }
+
+// TestVerifyPartialProofValidation checks that VerifyPartialProof and
+// MakeProofFull reject malformed targets, mismatched hash counts, and excess
+// trailing proof hashes, while still permitting re-verification after caching.
+func TestVerifyPartialProofValidation(t *testing.T) {
+	// Setup: build an 8-leaf full MapPollard with leaf 1 deleted (leaf 0
+	// promoted to row 1) and generate valid proofs for leaf 2 and {2,3}.
+	leaves := make([]Leaf, 8)
+	hashes := make([]Hash, 8)
+	for i := range leaves {
+		hashes[i] = Hash{byte(i + 1)}
+		leaves[i] = Leaf{Hash: hashes[i], Remember: false}
+	}
+
+	full := NewMapPollard(true)
+	require.NoError(t, full.Modify(leaves, nil, Proof{}))
+	proof1, err := full.Prove([]Hash{hashes[1]})
+	require.NoError(t, err)
+	require.NoError(t, full.Modify(nil, []Hash{hashes[1]}, proof1))
+
+	proof2, err := full.Prove([]Hash{hashes[2]})
+	require.NoError(t, err)
+	proof23, err := full.Prove([]Hash{hashes[2], hashes[3]})
+	require.NoError(t, err)
+
+	// Helper returning a fresh roots-only (CSN) MapPollard with no cached nodes.
+	newCSN := func(t *testing.T) *MapPollard {
+		t.Helper()
+		p := NewMapPollardFromRoots(full.GetRoots(), full.GetNumLeaves())
+		require.Equal(t, full.TotalRows, p.TotalRows)
+		return &p
+	}
+
+	t.Run("valid proof on an InitWithStump pollard", func(t *testing.T) {
+		p := InitWithStump(full.GetStump())
+		require.NoError(t, p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2]}, proof2.Proof, false))
+	})
+
+	t.Run("empty targets with trailing proof hash", func(t *testing.T) {
+		p := newCSN(t)
+		err := p.VerifyPartialProof(nil, nil, []Hash{{0xff}}, false)
+		require.ErrorContains(t, err, "proof too long")
+	})
+
+	t.Run("valid target with excess trailing proof hashes", func(t *testing.T) {
+		p := newCSN(t)
+		padded := append(append([]Hash(nil), proof2.Proof...), Hash{0xff})
+		err := p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2]}, padded, false)
+		require.ErrorContains(t, err, "proof too long")
+	})
+
+	t.Run("mismatched delHashes and targets", func(t *testing.T) {
+		p := newCSN(t)
+		err := p.VerifyPartialProof(proof23.Targets, []Hash{hashes[2]}, nil, false)
+		require.ErrorContains(t, err, "got 1 hashes for 2 targets")
+		err = p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2], hashes[3]}, nil, false)
+		require.ErrorContains(t, err, "got 2 hashes for 1 targets")
+	})
+
+	t.Run("malformed targets", func(t *testing.T) {
+		p := newCSN(t)
+		// Out-of-forest target, duplicate target, target plus its parent, and
+		// ancestor colliding with a right-sibling target.
+		err := p.VerifyPartialProof([]uint64{100}, []Hash{hashes[2]}, nil, false)
+		require.ErrorContains(t, err, "is not a node in the accumulator")
+		err = p.VerifyPartialProof([]uint64{3, 3}, []Hash{hashes[3], hashes[2]}, nil, false)
+		require.ErrorContains(t, err, "duplicate target")
+		err = p.VerifyPartialProof(
+			[]uint64{2, Parent(2, defaultForestRows)},
+			[]Hash{hashes[2], hashes[0]},
+			nil, false)
+		require.ErrorContains(t, err, "overlapping target at position 9")
+		h23 := parentHash(hashes[2], hashes[3])
+		h45 := parentHash(hashes[4], hashes[5])
+		err = p.VerifyPartialProof(
+			[]uint64{6, Parent(4, defaultForestRows), Parent(6, defaultForestRows)},
+			[]Hash{hashes[6], h45, h23},
+			nil, false)
+		require.ErrorContains(t, err, "overlapping target at position 11")
+	})
+
+	t.Run("re-verification after caching still succeeds", func(t *testing.T) {
+		p := newCSN(t)
+		require.NoError(t, p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2]}, proof2.Proof, true))
+		require.Empty(t, p.GetMissingPositions(proof2.Targets))
+		// Cached siblings satisfy verification with zero supplied proof hashes.
+		require.NoError(t, p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2]}, nil, false))
+		// All sibling positions are now cached, mirroring orphan tx re-verification.
+		require.NoError(t, p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2]}, proof2.Proof, false))
+		// Excess trailing proof hashes are still rejected even when cached.
+		padded := append(slices.Clone(proof2.Proof), Hash{0xff})
+		err := p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2]}, padded, false)
+		require.ErrorContains(t, err, "proof too long")
+	})
+
+	t.Run("MakeProofFull rejects invalid targets and mismatched haves", func(t *testing.T) {
+		p := newCSN(t)
+		gotProof, err := p.MakeProofFull(proof2.Targets, []bool{true, true, true}, proof2.Proof)
+		require.NoError(t, err)
+		require.Equal(t, &proof2, gotProof)
+
+		_, err = p.MakeProofFull([]uint64{100}, nil, nil)
+		require.ErrorContains(t, err, "is not a node in the accumulator")
+		_, err = p.MakeProofFull([]uint64{3, 3}, nil, nil)
+		require.ErrorContains(t, err, "duplicate target")
+		_, err = p.MakeProofFull([]uint64{2, Parent(2, defaultForestRows)}, nil, nil)
+		require.ErrorContains(t, err, "overlapping target at position 9")
+		_, err = p.MakeProofFull(proof2.Targets, []bool{}, nil)
+		require.ErrorContains(t, err, "haves length 0 does not match proof positions length 3")
+		_, err = p.MakeProofFull(proof2.Targets, []bool{true, true, true, false}, proof2.Proof)
+		require.ErrorContains(t, err, "haves length 4 does not match proof positions length 3")
+
+		require.NoError(t, p.VerifyPartialProof(proof2.Targets, []Hash{hashes[2]}, proof2.Proof, true))
+		gotProof, err = p.MakeProofFull(proof2.Targets, []bool{false, false, false}, nil)
+		require.NoError(t, err)
+		require.Equal(t, &proof2, gotProof)
+	})
+}
