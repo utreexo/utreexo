@@ -1424,6 +1424,7 @@ func InitWithStump(s Stump) *MapPollard {
 
 	mp.Roots = s.Roots
 	mp.NumLeaves = s.NumLeaves
+	mp.TotalRows = TreeRows(s.NumLeaves)
 
 	return &mp
 }
@@ -2500,6 +2501,7 @@ func (m *MapPollard) GetLeafHashPositions(hashes []Hash) []uint64 {
 func NewMapPollardFromRoots(rootHashes []Hash, numLeaves uint64) MapPollard {
 	m := NewMapPollard(false)
 	m.NumLeaves = numLeaves
+	m.TotalRows = TreeRows(numLeaves)
 
 	for _, rootHash := range rootHashes {
 		m.Nodes.Put(rootHash, Node{AddIndex: -1})
