@@ -1560,15 +1560,30 @@ func (f *Forest) Modify(adds []Leaf, delHashes []Hash, _ Proof) error {
 // persists the block accounting. The caller holds f.mu and has checked
 // recordMode.
 func (f *Forest) modifyInternal(adds []Leaf, delHashes []Hash) error {
-	// Reject unknown deletions before anything is written: a rejected block
-	// leaves the forest untouched, including its generated-leaves claim.
+	// Reject unknown, duplicate, or already-deleted leaves before anything is
+	// written: a rejected block leaves the forest untouched, including its
+	// generated-leaves claim.
+	var seen map[uint64]struct{}
+	if len(delHashes) > 1 {
+		seen = make(map[uint64]struct{}, len(delHashes))
+	}
 	for _, delHash := range delHashes {
-		_, found, err := f.positionMap.Get(delHash)
+		packed, found, err := f.positionMap.Get(delHash)
 		if err != nil {
 			return fmt.Errorf("positionMap.Get: %w", err)
 		}
 		if !found {
 			return fmt.Errorf("delhash %v not found in position map", delHash)
+		}
+		pos := unpackPos(packed)
+		if f.deletedLeafPositions.isSet(pos) {
+			return fmt.Errorf("delhash %v has already been deleted in the forest", delHash)
+		}
+		if seen != nil {
+			if _, dup := seen[pos]; dup {
+				return fmt.Errorf("duplicate delhash %v in modify", delHash)
+			}
+			seen[pos] = struct{}{}
 		}
 	}
 
@@ -1997,6 +2012,10 @@ func (f *Forest) Verify(delHashes []Hash, _ Proof, _ bool) error {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
+	var seen map[uint64]struct{}
+	if len(delHashes) > 1 {
+		seen = make(map[uint64]struct{}, len(delHashes))
+	}
 	for _, delHash := range delHashes {
 		packed, found, err := f.positionMap.Get(delHash)
 		if err != nil {
@@ -2006,8 +2025,15 @@ func (f *Forest) Verify(delHashes []Hash, _ Proof, _ bool) error {
 			return fmt.Errorf("hash %v doesn't exist in the forest", delHash)
 		}
 
-		if f.deletedLeafPositions.isSet(unpackPos(packed)) {
+		pos := unpackPos(packed)
+		if f.deletedLeafPositions.isSet(pos) {
 			return fmt.Errorf("hash %v has already been deleted in the forest", delHash)
+		}
+		if seen != nil {
+			if _, dup := seen[pos]; dup {
+				return fmt.Errorf("duplicate hash %v in verify", delHash)
+			}
+			seen[pos] = struct{}{}
 		}
 	}
 

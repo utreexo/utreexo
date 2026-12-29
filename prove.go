@@ -3,6 +3,7 @@ package utreexo
 import (
 	"encoding/hex"
 	"fmt"
+	"math/bits"
 	"sort"
 	"strings"
 
@@ -32,6 +33,38 @@ type Proof struct {
 	// |---\   |---\
 	// 00  01  02  03
 	Proof []Hash
+}
+
+// IsCanonical reports whether p is canonically formed for an accumulator with
+// numLeaves leaves: every target names a distinct node in the accumulator with
+// no target an ancestor of another, no proof hash is empty, and the proof hash
+// count equals the exact number of sibling positions required by
+// ProofPositions for the targets at TreeRows(numLeaves). Targets may be in any
+// order (such as block deletion order) and p is not mutated.
+func (p Proof) IsCanonical(numLeaves uint64) bool {
+	treeRows := TreeRows(numLeaves)
+	if treeRows > defaultForestRows {
+		return false
+	}
+	if len(p.Targets) == 0 {
+		return len(p.Proof) == 0
+	}
+	for _, h := range p.Proof {
+		if h == empty {
+			return false
+		}
+	}
+
+	targets := copySortedFunc(p.Targets, uint64Cmp)
+	if err := validateAndTranslateTargets(targets, numLeaves, treeRows); err != nil {
+		return false
+	}
+
+	_, proofCount, err := validatedProofPositions(targets, numLeaves, treeRows, false)
+	if err != nil {
+		return false
+	}
+	return len(p.Proof) == proofCount
 }
 
 // String returns a string of the proof. Useful for debugging.
@@ -408,13 +441,16 @@ func deTwinHashAndPos(hnp hashAndPos, forestRows uint8) hashAndPos {
 // Verify calculates the root hashes from the passed in proof and delHashes and
 // compares it against the current roots in the pollard.
 func (p *Pollard) Verify(delHashes []Hash, proof Proof, remember bool) error {
-	if len(delHashes) == 0 {
-		return nil
-	}
-
 	if len(delHashes) != len(proof.Targets) {
 		return fmt.Errorf("Pollard.Verify fail. Was given %d targets but got %d hashes",
 			len(proof.Targets), len(delHashes))
+	}
+	if len(delHashes) == 0 {
+		if len(proof.Proof) != 0 {
+			return fmt.Errorf("invalid proof: proof too long, "+
+				"used 0 of %d proof hashes", len(proof.Proof))
+		}
+		return nil
 	}
 
 	_, rootCandidates, err := calculateHashes(p.NumLeaves, delHashes, proof)
@@ -511,9 +547,133 @@ func nextLeastSlice(slice1, slice2 []uint64, idx1, idx2 int) int {
 	return -1
 }
 
-// getNextPos returns the next position in the given slices along with
-// index of the slice and the index of the sibling slice (if there's a sibling).
-func getNextPos(slice1, slice2 []uint64, slice1Idx, slice2Idx int) (uint64, int, int) {
+// validateAndTranslateTargets checks that every position in the sorted slice
+// names a distinct node in an accumulator with numLeaves leaves (in
+// defaultForestRows coordinates) and translates it in place to totalRows.
+//
+// Because valid positions remain strictly ordered after translation, the
+// output slice stays sorted and aligned with any parallel hash slice.
+func validateAndTranslateTargets(positions []uint64, numLeaves uint64, totalRows uint8) error {
+	if totalRows > defaultForestRows {
+		return fmt.Errorf("invalid proof: numLeaves %d exceeds supported rows", numLeaves)
+	}
+
+	var prev uint64
+	for i, pos := range positions {
+		if i > 0 && pos == prev {
+			return fmt.Errorf("invalid proof: duplicate target %d", pos)
+		}
+		prev = pos
+
+		// Fast path: bottom-row leaves have row 0, need no translation,
+		// and are valid whenever pos < numLeaves (since numLeaves <= 1<<63).
+		if pos < numLeaves {
+			continue
+		}
+
+		// In defaultForestRows (63), a node on row r has r leading 1 bits,
+		// a 0 bit at (63-r), and its within-row offset in the low (63-r) bits.
+		// For pos == math.MaxUint64, row is 64 and numLeaves>>64 == 0, which
+		// is rejected by offset >= 0.
+		row := uint8(bits.LeadingZeros64(^pos))
+		offset := (pos << row) >> row
+		if offset >= numLeaves>>row {
+			return fmt.Errorf("invalid proof: target %d is not a node "+
+				"in the accumulator", pos)
+		}
+		if totalRows != defaultForestRows {
+			positions[i] = offset + startPositionAtRow(row, totalRows)
+		}
+	}
+	return nil
+}
+
+// validatedProofPositions walks a sorted slice of validated, translated
+// targets in totalRows space using getNextPos and returns an error if any
+// target overlaps with an ancestor target. When collect is true it returns the
+// required sibling positions. When collect is false it only returns their
+// count without allocating the positions slice.
+func validatedProofPositions(targets []uint64, numLeaves uint64, totalRows uint8,
+	collect bool) ([]uint64, int, error) {
+
+	if len(targets) == 0 {
+		return nil, 0, nil
+	}
+
+	// At most len(targets) parent positions are live in nextProves at once.
+	// Compacting once len(targets) entries are consumed bounds nextProves to
+	// 2*len(targets) with a single allocation.
+	nextProves := make([]uint64, 0, len(targets)*2)
+	var proofPositions []uint64
+	if collect {
+		estPerTarget := int(totalRows) + 1
+		if nBits := bits.Len(uint(len(targets))); nBits > 2 && estPerTarget > nBits-2 {
+			estPerTarget -= nBits - 2
+		}
+		proofPositions = make([]uint64, 0, len(targets)*estPerTarget)
+	}
+	proofCount := 0
+	targetsIdx := 0
+	nextProvesIdx := 0
+
+	maxPos, _ := maxPositionAtRow(0, totalRows, numLeaves)
+	for row := uint8(0); row <= totalRows; {
+		if nextProvesIdx >= len(targets) {
+			n := copy(nextProves, nextProves[nextProvesIdx:])
+			nextProves = nextProves[:n]
+			nextProvesIdx = 0
+		}
+
+		pos, idx, sibIdx, collision := getNextPos(targets, nextProves, targetsIdx, nextProvesIdx)
+		if idx == -1 {
+			break
+		}
+		if collision {
+			return nil, 0, fmt.Errorf("invalid proof: overlapping target at position %d", pos)
+		}
+		if idx == 0 {
+			targetsIdx++
+		} else {
+			nextProvesIdx++
+		}
+
+		for pos > maxPos {
+			if row == totalRows {
+				return nil, 0, fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", pos)
+			}
+			row++
+			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
+		}
+
+		if isRootPositionOnRow(pos, numLeaves, row) {
+			continue
+		}
+
+		if sibIdx != -1 {
+			if sibIdx == 0 {
+				targetsIdx++
+			} else {
+				nextProvesIdx++
+			}
+		} else {
+			if collect {
+				proofPositions = append(proofPositions, sibling(pos))
+			}
+			proofCount++
+		}
+
+		nextProves = append(nextProves, Parent(pos, totalRows))
+	}
+
+	return proofPositions, proofCount, nil
+}
+
+// getNextPos returns the next position in the given slices along with the
+// index of the slice, the index of the sibling slice (if there's a sibling),
+// and whether two entries collided at the same position (which happens if a
+// target is duplicated or is an ancestor of another target).
+func getNextPos(slice1, slice2 []uint64, slice1Idx, slice2Idx int) (uint64, int, int, bool) {
 	// Grab the next position.
 	var pos uint64
 	idx := nextLeastSlice(slice1, slice2, slice1Idx, slice2Idx)
@@ -526,23 +686,38 @@ func getNextPos(slice1, slice2 []uint64, slice1Idx, slice2Idx int) (uint64, int,
 		slice2Idx++
 	default:
 		// Break if we don't have anymore elements left.
-		return pos, -1, -1
+		return pos, -1, -1, false
 	}
 
 	// Attempt to grab the sibling of the current position to process.
 	sibIdx := nextLeastSlice(slice1, slice2, slice1Idx, slice2Idx)
+	var nextPos uint64
 	switch sibIdx {
 	case 0:
-		if rightSib(pos) != slice1[slice1Idx] {
-			sibIdx = -1
-		}
+		nextPos = slice1[slice1Idx]
 	case 1:
-		if rightSib(pos) != slice2[slice2Idx] {
-			sibIdx = -1
-		}
+		nextPos = slice2[slice2Idx]
+	default:
+		return pos, idx, -1, false
 	}
 
-	return pos, idx, sibIdx
+	// If the very next position equals pos, the same node appeared twice
+	// across slice1 and slice2 (such as a target and an ancestor that hashed
+	// up to the same position).
+	if nextPos == pos {
+		return pos, idx, -1, true
+	}
+
+	if rightSib(pos) != nextPos {
+		sibIdx = -1
+	} else if sibIdx == 1 && slice1Idx < len(slice1) && slice1[slice1Idx] == nextPos {
+		// nextLeastSlice picks slice2 on ties, so check whether slice1 also
+		// holds this right sibling (e.g. a target that is both a right sibling
+		// of pos and an ancestor of a lower target).
+		return nextPos, idx, -1, true
+	}
+
+	return pos, idx, sibIdx, false
 }
 
 // modifyInstruction is just two slice of hashes. One for before and one for after.
@@ -567,7 +742,19 @@ func (m *modifyInstruction) String() string {
 func generateModifyIns(numLeaves uint64, delHashes []Hash, proof Proof) (
 	modifyInstruction, error) {
 
+	if len(delHashes) != len(proof.Targets) {
+		return modifyInstruction{}, fmt.Errorf("invalid proof: got %d hashes "+
+			"for %d targets", len(delHashes), len(proof.Targets))
+	}
+
 	totalRows := TreeRows(numLeaves)
+
+	// toHashAndPos copies the targets so the original isn't mutated.
+	toProve := toHashAndPos(proof.Targets, delHashes)
+	if err := validateAndTranslateTargets(toProve.positions, numLeaves, totalRows); err != nil {
+		return modifyInstruction{}, err
+	}
+	toProveIdx := 0
 
 	// Where all the parent hashes we've calculated in a given row will go to.
 	nextProves := hashAndPos{make([]uint64, 0, len(proof.Targets)), make([]Hash, 0, len(proof.Targets))}
@@ -576,22 +763,19 @@ func generateModifyIns(numLeaves uint64, delHashes []Hash, proof Proof) (
 	// Where all the parent hashes we've calculated in a given row will go to.
 	nextHashes := hashAndPos{make([]uint64, 0, len(proof.Targets)), make([]Hash, 0, len(proof.Targets))}
 
-	// toHashAndPos copies the targets so the original isn't mutated.
-	toProve := toHashAndPos(proof.Targets, delHashes)
-	if totalRows != defaultForestRows {
-		toProve.positions = translatePositions(toProve.positions, defaultForestRows, totalRows)
-	}
-	toProveIdx := 0
-
 	// Separate index for the hashes in the passed in proof.
 	proofHashIdx := 0
 	for row := uint8(0); row <= totalRows; {
 		// Grab the next position and hash to process.
 		var proveHash Hash
 		var modifyHash Hash
-		provePos, idx, sibIdx := getNextPos(toProve.positions, nextProves.positions, toProveIdx, nextProvesIdx)
+		provePos, idx, sibIdx, collision := getNextPos(toProve.positions, nextProves.positions, toProveIdx, nextProvesIdx)
 		if idx == -1 {
 			break
+		}
+		if collision {
+			return modifyInstruction{}, fmt.Errorf("invalid proof: overlapping "+
+				"target at position %d", provePos)
 		}
 		if idx == 0 {
 			proveHash = toProve.hashes[toProveIdx]
@@ -604,12 +788,17 @@ func generateModifyIns(numLeaves uint64, delHashes []Hash, proof Proof) (
 		}
 
 		// Keep incrementing the row if the current position is greater
-		// than the max position on this row.
+		// than the max position on this row. A position greater than the
+		// max position on the top row is outside the forest.
 		//
-		// Cannot error out here because this loop already checks that
-		// row is lower than totalRows.
+		// Cannot error out here because row is at most totalRows.
 		maxPos, _ := maxPositionAtRow(row, totalRows, numLeaves)
 		for provePos > maxPos {
+			if row == totalRows {
+				err := fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", provePos)
+				return modifyInstruction{}, err
+			}
 			row++
 			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
 		}
@@ -651,6 +840,11 @@ func generateModifyIns(numLeaves uint64, delHashes []Hash, proof Proof) (
 
 		modifyNextHash := getNextHash(provePos, modifyHash, modifySibHash)
 		nextHashes.Append(Parent(provePos, totalRows), modifyNextHash)
+	}
+
+	if proofHashIdx != len(proof.Proof) {
+		return modifyInstruction{}, fmt.Errorf("invalid proof: proof too long, "+
+			"used %d of %d proof hashes", proofHashIdx, len(proof.Proof))
 	}
 
 	nextProves = mergeSortedHashAndPos(nextProves, toProve)
@@ -765,7 +959,19 @@ func (ins *ingestInstruction) String() string {
 func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) (
 	ingestInstruction, undoInfo, []Hash, error) {
 
+	if len(delHashes) != len(proof.Targets) {
+		return ingestInstruction{}, undoInfo{}, nil, fmt.Errorf("invalid proof: "+
+			"got %d hashes for %d targets", len(delHashes), len(proof.Targets))
+	}
+
 	totalRows := TreeRows(numLeaves)
+
+	// toHashAndPos copies the targets so the original isn't mutated.
+	toProve := toHashAndPos(proof.Targets, delHashes)
+	if err := validateAndTranslateTargets(toProve.positions, numLeaves, totalRows); err != nil {
+		return ingestInstruction{}, undoInfo{}, nil, err
+	}
+	toProveIdx := 0
 
 	ingestIns := ingestInstruction{Hashes: make([]Hash, 0, len(delHashes)*2)}
 
@@ -776,14 +982,9 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 	// Where all the parent hashes we've calculated in a given row will go to.
 	nextHashes := hashAndPos{make([]uint64, 0, len(proof.Targets)), make([]Hash, 0, len(proof.Targets))}
 
-	undoInf := initUndoInfo(len(proof.Proof))
+	undoCap := min(len(proof.Proof), len(proof.Targets)*int(totalRows+1))
+	undoInf := initUndoInfo(undoCap)
 
-	// toHashAndPos copies the targets so the original isn't mutated.
-	toProve := toHashAndPos(proof.Targets, delHashes)
-	if totalRows != defaultForestRows {
-		toProve.positions = translatePositions(toProve.positions, defaultForestRows, totalRows)
-	}
-	toProveIdx := 0
 	// Where all the root hashes that we've calculated will go to.
 	calculatedRootHashes := make([]Hash, 0, numRoots(numLeaves))
 
@@ -795,9 +996,13 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 		// Grab the next position and hash to process.
 		var proveHash Hash
 		var modifyHash Hash
-		provePos, idx, sibIdx := getNextPos(toProve.positions, nextProves.positions, toProveIdx, nextProvesIdx)
+		provePos, idx, sibIdx, collision := getNextPos(toProve.positions, nextProves.positions, toProveIdx, nextProvesIdx)
 		if idx == -1 {
 			break
+		}
+		if collision {
+			return ingestInstruction{}, undoInfo{}, nil, fmt.Errorf("invalid proof: "+
+				"overlapping target at position %d", provePos)
 		}
 		if idx == 0 {
 			proveHash = toProve.hashes[toProveIdx]
@@ -810,12 +1015,17 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 		}
 
 		// Keep incrementing the row if the current position is greater
-		// than the max position on this row.
+		// than the max position on this row. A position greater than the
+		// max position on the top row is outside the forest.
 		//
-		// Cannot error out here because this loop already checks that
-		// row is lower than totalRows.
+		// Cannot error out here because row is at most totalRows.
 		maxPos, _ := maxPositionAtRow(row, totalRows, numLeaves)
 		for provePos > maxPos {
+			if row == totalRows {
+				err := fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", provePos)
+				return ingestInstruction{}, undoInfo{}, nil, err
+			}
 			row++
 			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
 		}
@@ -939,6 +1149,11 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 		}
 	}
 
+	if proofHashIdx != len(proof.Proof) {
+		return ingestInstruction{}, undoInfo{}, nil, fmt.Errorf("invalid proof: "+
+			"proof too long, used %d of %d proof hashes", proofHashIdx, len(proof.Proof))
+	}
+
 	nextProves = mergeSortedHashAndPos(nextProves, toProve)
 	for i := range toProve.hashes {
 		toProve.hashes[i] = empty
@@ -953,23 +1168,27 @@ func generateIngestAndUndoInfo(numLeaves uint64, delHashes []Hash, proof Proof) 
 // hashes of the roots and the nodes used to calculate the roots after the
 // deletion of the targets.
 func calculateHashes(numLeaves uint64, delHashes []Hash, proof Proof) (hashAndPos, []Hash, error) {
-	totalRows := TreeRows(numLeaves)
-
-	// Where all the parent hashes we've calculated in a given row will go to.
-	nextProves := hashAndPos{make([]uint64, 0, len(proof.Targets)), make([]Hash, 0, len(proof.Targets))}
-	nextProvesIdx := 0
-
 	// These are the leaves to be proven. Each represent a position and the
 	// hash of a leaf.
 	if delHashes == nil {
 		delHashes = make([]Hash, len(proof.Targets))
+	} else if len(delHashes) != len(proof.Targets) {
+		return hashAndPos{}, nil, fmt.Errorf("invalid proof: got %d hashes "+
+			"for %d targets", len(delHashes), len(proof.Targets))
 	}
+
+	totalRows := TreeRows(numLeaves)
+
 	// toHashAndPos copies the targets so the original isn't mutated.
 	toProve := toHashAndPos(proof.Targets, delHashes)
-	if totalRows != defaultForestRows {
-		toProve.positions = translatePositions(toProve.positions, defaultForestRows, totalRows)
+	if err := validateAndTranslateTargets(toProve.positions, numLeaves, totalRows); err != nil {
+		return hashAndPos{}, nil, err
 	}
 	toProveIdx := 0
+
+	// Where all the parent hashes we've calculated in a given row will go to.
+	nextProves := hashAndPos{make([]uint64, 0, len(proof.Targets)), make([]Hash, 0, len(proof.Targets))}
+	nextProvesIdx := 0
 
 	// Where all the root hashes that we've calculated will go to.
 	calculatedRootHashes := make([]Hash, 0, numRoots(numLeaves))
@@ -979,9 +1198,13 @@ func calculateHashes(numLeaves uint64, delHashes []Hash, proof Proof) (hashAndPo
 	for row := uint8(0); row <= totalRows; {
 		// Grab the next position and hash to process.
 		var proveHash Hash
-		provePos, idx, sibIdx := getNextPos(toProve.positions, nextProves.positions, toProveIdx, nextProvesIdx)
+		provePos, idx, sibIdx, collision := getNextPos(toProve.positions, nextProves.positions, toProveIdx, nextProvesIdx)
 		if idx == -1 {
 			break
+		}
+		if collision {
+			return hashAndPos{}, nil, fmt.Errorf("invalid proof: overlapping "+
+				"target at position %d", provePos)
 		}
 		if idx == 0 {
 			proveHash = toProve.hashes[toProveIdx]
@@ -992,12 +1215,17 @@ func calculateHashes(numLeaves uint64, delHashes []Hash, proof Proof) (hashAndPo
 		}
 
 		// Keep incrementing the row if the current position is greater
-		// than the max position on this row.
+		// than the max position on this row. A position greater than the
+		// max position on the top row is outside the forest.
 		//
-		// Cannot error out here because this loop already checks that
-		// row is lower than totalRows.
+		// Cannot error out here because row is at most totalRows.
 		maxPos, _ := maxPositionAtRow(row, totalRows, numLeaves)
 		for provePos > maxPos {
+			if row == totalRows {
+				err := fmt.Errorf("invalid proof: position %d is "+
+					"outside the forest", provePos)
+				return hashAndPos{}, nil, err
+			}
 			row++
 			maxPos, _ = maxPositionAtRow(row, totalRows, numLeaves)
 		}
@@ -1032,6 +1260,11 @@ func calculateHashes(numLeaves uint64, delHashes []Hash, proof Proof) (hashAndPo
 		// Calculate the next hash.
 		nextHash := getNextHash(provePos, proveHash, sibHash)
 		nextProves.Append(Parent(provePos, totalRows), nextHash)
+	}
+
+	if proofHashIdx != len(proof.Proof) {
+		return hashAndPos{}, nil, fmt.Errorf("invalid proof: proof too long, "+
+			"used %d of %d proof hashes", proofHashIdx, len(proof.Proof))
 	}
 
 	// Add in the targets as well since we need them as well to calculate up

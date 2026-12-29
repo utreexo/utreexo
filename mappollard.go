@@ -1424,6 +1424,7 @@ func InitWithStump(s Stump) *MapPollard {
 
 	mp.Roots = s.Roots
 	mp.NumLeaves = s.NumLeaves
+	mp.TotalRows = TreeRows(s.NumLeaves)
 
 	return &mp
 }
@@ -1902,12 +1903,19 @@ func (m *MapPollard) MakeProofFull(origTargets []uint64, haves []bool, proofHash
 	// Sort targets first. Copy to avoid mutating the original.
 	targets := copySortedFunc(origTargets, uint64Cmp)
 	treeRows := TreeRows(m.NumLeaves)
-	if treeRows != defaultForestRows {
-		targets = translatePositions(targets, defaultForestRows, treeRows)
+	if err := validateAndTranslateTargets(targets, m.NumLeaves, treeRows); err != nil {
+		return nil, err
 	}
 
 	// Figure out what hashes at which positions are needed.
-	proofPositions, _ := ProofPositions(targets, m.NumLeaves, treeRows)
+	proofPositions, _, err := validatedProofPositions(targets, m.NumLeaves, treeRows, true)
+	if err != nil {
+		return nil, err
+	}
+	if len(haves) != len(proofPositions) {
+		return nil, fmt.Errorf("haves length %d does not match proof positions length %d",
+			len(haves), len(proofPositions))
+	}
 
 	// Where we'll merge the hashes that we already have with the proofHashes provided.
 	allProofHashes, err := m.getHashesByPositions(proofPositions)
@@ -1943,33 +1951,44 @@ func (m *MapPollard) VerifyPartialProof(origTargets []uint64, delHashes, proofHa
 	m.rwLock.Lock()
 	defer m.rwLock.Unlock()
 
+	if len(delHashes) != len(origTargets) {
+		return fmt.Errorf("invalid proof: got %d hashes for %d targets",
+			len(delHashes), len(origTargets))
+	}
+
 	// Sort targets first. Copy to avoid mutating the original.
 	targets := copySortedFunc(origTargets, uint64Cmp)
 	treeRows := TreeRows(m.NumLeaves)
-	if treeRows != defaultForestRows {
-		targets = translatePositions(targets, defaultForestRows, treeRows)
+	if err := validateAndTranslateTargets(targets, m.NumLeaves, treeRows); err != nil {
+		return err
 	}
 
 	// Figure out what hashes at which positions are needed.
-	proofPositions, _ := ProofPositions(targets, m.NumLeaves, treeRows)
+	proofPositions, _, err := validatedProofPositions(targets, m.NumLeaves, treeRows, true)
+	if err != nil {
+		return err
+	}
+	if len(proofHashes) > len(proofPositions) {
+		return fmt.Errorf("invalid proof: proof too long, got %d hashes for at most %d positions",
+			len(proofHashes), len(proofPositions))
+	}
 
 	// Where we'll merge the hashes that we already have with the proofHashes provided.
-	allProofHashes := make([]Hash, 0, len(proofPositions))
+	allProofHashes, err := m.getHashesByPositions(proofPositions)
+	if err != nil {
+		return err
+	}
 
 	proofHashIdx := 0
-	for _, pos := range proofPositions {
-		hash := m.GetHash(pos)
+	for i, hash := range allProofHashes {
 		if hash == empty {
 			// We couldn't fetch the hash from the accumulator so it should
 			// be provided in the proofHashes.
 			if len(proofHashes) <= proofHashIdx {
 				return fmt.Errorf("proof too short")
 			}
-			allProofHashes = append(allProofHashes, proofHashes[proofHashIdx])
+			allProofHashes[i] = proofHashes[proofHashIdx]
 			proofHashIdx++
-		} else {
-			// We have the hash so use that instead.
-			allProofHashes = append(allProofHashes, hash)
 		}
 	}
 
@@ -2500,6 +2519,7 @@ func (m *MapPollard) GetLeafHashPositions(hashes []Hash) []uint64 {
 func NewMapPollardFromRoots(rootHashes []Hash, numLeaves uint64) MapPollard {
 	m := NewMapPollard(false)
 	m.NumLeaves = numLeaves
+	m.TotalRows = TreeRows(numLeaves)
 
 	for _, rootHash := range rootHashes {
 		m.Nodes.Put(rootHash, Node{AddIndex: -1})

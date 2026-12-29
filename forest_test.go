@@ -1448,3 +1448,88 @@ func TestForestBlockCountsReconciliation(t *testing.T) {
 		})
 	}
 }
+
+// TestForestRejectsAlreadyDeletedInModify checks that Modify rejects deleting
+// a leaf that was already deleted in an earlier block so a later Undo cannot
+// clear its deletion bit and resurrect it.
+func TestForestRejectsAlreadyDeletedInModify(t *testing.T) {
+	// Setup: open a 4-leaf Forest and delete leaf 0 once.
+	f, err := OpenForest(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close([32]byte{})) }()
+
+	leaves := make([]Leaf, 4)
+	hashes := make([]Hash, 4)
+	for i := range leaves {
+		hashes[i] = Hash{byte(i + 1)}
+		leaves[i] = Leaf{Hash: hashes[i]}
+	}
+
+	require.NoError(t, f.Modify(leaves, nil, Proof{}))
+	require.NoError(t, f.Modify(nil, hashes[0:1], Proof{}))
+	rootsAfterDel := f.GetRoots()
+
+	// Re-deleting hashes[0] must fail without mutating the forest.
+	err = f.Modify(nil, hashes[0:1], Proof{})
+	require.ErrorContains(t, err, "already been deleted")
+	require.Equal(t, rootsAfterDel, f.GetRoots())
+	require.Equal(t, uint64(4), f.GetNumLeaves())
+
+	// Mixed batch (valid deletion + addition + already-deleted leaf) must fail
+	// atomically without deleting hashes[1] or adding the new leaf.
+	err = f.Modify([]Leaf{{Hash: Hash{0x99}}}, []Hash{hashes[1], hashes[0]}, Proof{})
+	require.ErrorContains(t, err, "already been deleted")
+	require.Equal(t, rootsAfterDel, f.GetRoots())
+	require.Equal(t, uint64(4), f.GetNumLeaves())
+	require.NoError(t, f.Verify([]Hash{hashes[1]}, Proof{}, false))
+	_, err = f.Prove([]Hash{hashes[1]})
+	require.NoError(t, err)
+
+	// A subsequent valid block and its Undo must restore hashes[1] while keeping
+	// hashes[0] deleted.
+	addHash := Hash{0xaa}
+	require.NoError(t, f.Modify([]Leaf{{Hash: addHash}}, []Hash{hashes[1]}, Proof{}))
+	require.NoError(t, f.Undo([]Hash{addHash}, Proof{}, []Hash{hashes[1]}, rootsAfterDel))
+	require.Equal(t, rootsAfterDel, f.GetRoots())
+	require.NoError(t, f.Verify([]Hash{hashes[1]}, Proof{}, false))
+	err = f.Verify([]Hash{hashes[0]}, Proof{}, false)
+	require.ErrorContains(t, err, "already been deleted")
+}
+
+// TestForestRejectsDuplicateDelHashes checks that Verify and Modify reject
+// duplicate leaf hashes within the same call without mutating the forest,
+// including when the duplicated leaf is the last surviving leaf of a subtree.
+func TestForestRejectsDuplicateDelHashes(t *testing.T) {
+	f, err := OpenForest(t.TempDir())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close([32]byte{})) }()
+
+	leaves := make([]Leaf, 4)
+	hashes := make([]Hash, 4)
+	for i := range leaves {
+		hashes[i] = Hash{byte(i + 1)}
+		leaves[i] = Leaf{Hash: hashes[i]}
+	}
+
+	require.NoError(t, f.Modify(leaves, nil, Proof{}))
+	rootsBefore := f.GetRoots()
+
+	// Duplicate live leaf in Verify and Modify (with an add).
+	err = f.Verify([]Hash{hashes[1], hashes[1]}, Proof{}, false)
+	require.ErrorContains(t, err, "duplicate hash")
+	err = f.Modify([]Leaf{{Hash: Hash{0xbb}}}, []Hash{hashes[1], hashes[1]}, Proof{})
+	require.ErrorContains(t, err, "duplicate delhash")
+	require.Equal(t, rootsBefore, f.GetRoots())
+	require.Equal(t, uint64(4), f.GetNumLeaves())
+
+	// Delete leaves 0, 1, and 2 so leaf 3 is promoted to the root. Deleting
+	// hashes[3] twice in one call must not change the root.
+	require.NoError(t, f.Modify(nil, hashes[:3], Proof{}))
+	rootsPromoted := f.GetRoots()
+	err = f.Verify([]Hash{hashes[3], hashes[3]}, Proof{}, false)
+	require.ErrorContains(t, err, "duplicate hash")
+	err = f.Modify(nil, []Hash{hashes[3], hashes[3]}, Proof{})
+	require.ErrorContains(t, err, "duplicate delhash")
+	require.Equal(t, rootsPromoted, f.GetRoots())
+	require.Equal(t, uint64(4), f.GetNumLeaves())
+}
