@@ -1,3 +1,5 @@
+//go:build !amd64
+
 package forest
 
 import "github.com/utreexo/utreexo"
