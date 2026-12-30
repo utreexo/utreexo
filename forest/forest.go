@@ -77,6 +77,13 @@ type Forest struct {
 
 	// Scratch subtree256 used under write lock for single-block Modify/Undo helpers.
 	scratchTile subtree256
+
+	// Reusable ApplyBatch scratch storage (exclusively owned under f.mu.Lock()).
+	stage1Live  [posShardCount]map[utreexo.Hash]uint64
+	stage1Dead  [posShardCount]map[utreexo.Hash]struct{}
+	stage2Tiles []subtree256
+	stage4Frags [][]proofFragment
+	stage4Order [][]fragOrder
 }
 
 // Position packing constants: 44-bit leafPos | 19-bit addIndex | 1-bit overflow flag.

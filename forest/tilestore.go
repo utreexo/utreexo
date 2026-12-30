@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/utreexo/utreexo"
@@ -31,6 +33,10 @@ const (
 
 	// Default segment roll threshold: 256 MiB (strictly below the 512 MiB max offset).
 	defaultSegRollSize uint64 = 256 << 20
+
+	// Maximum gap and window size for coalesced elevator-sorted batch reads.
+	prefetchMaxGap    uint64 = 64 << 10 // 64 KiB
+	prefetchMaxWindow uint64 = 1 << 20  // 1 MiB
 
 	// Tiles within hotWindowTiles of the rightmost tip go to the hot stream; older
 	// tiles go directly to the cold stream.
@@ -550,6 +556,182 @@ func (s *tileStore) readLeafHash(tileID uint64, localIdx uint8, mid *midTree) (u
 		return emptyHash, err
 	}
 	return ct.leafHash(localIdx), nil
+}
+
+// prefetchBatch loads compact tiles for every full tileID (< limitFullTile) in
+// tileIDs into out (same length as tileIDs). Disk misses are sorted by
+// (isCold, segID, segOffset) and coalesced into 256 KB..1 MB sequential ReadAt
+// windows so spinning HDDs avoid random seeks. Cold prefetches never evict Tail Nursery.
+func (s *tileStore) prefetchBatch(tileIDs []uint64, limitFullTile uint64, mid *midTree, out []compactTile) error {
+	type diskMiss struct {
+		outIdx  int
+		tileID  uint64
+		isCold  bool
+		segID   uint32
+		segOff  uint64
+		rawSize uint64
+	}
+
+	type inlineLookup struct {
+		outIdx   int
+		tileID   uint64
+		localIdx uint8
+	}
+
+	var misses []diskMiss
+	var inlineLookups []inlineLookup
+
+	s.cacheMu.Lock()
+	for i, tid := range tileIDs {
+		if tid >= limitFullTile {
+			continue
+		}
+		if ct, ok := s.dirty[tid]; ok {
+			if !ct.mask.isEmpty() {
+				out[i] = ct
+			}
+			continue
+		}
+		if s.isMemoryOnly() || tid >= uint64(len(s.tileDir)) {
+			continue
+		}
+		entry := s.tileDir[tid]
+		if entry == 0 {
+			continue
+		}
+		if isInlineDirEntry(entry) {
+			inlineLookups = append(inlineLookups, inlineLookup{
+				outIdx:   i,
+				tileID:   tid,
+				localIdx: inlineDirLocalIdx(entry),
+			})
+			continue
+		}
+		if el, ok := s.nurseryMap[tid]; ok {
+			out[i] = el.Value.(*cachedTileItem).ct
+			continue
+		}
+		if el, ok := s.coldMap[tid]; ok {
+			out[i] = el.Value.(*cachedTileItem).ct
+			s.coldList.MoveToFront(el)
+			continue
+		}
+
+		isCold, liveCount, segOff, segID := unpackDiskDirEntry(entry)
+		misses = append(misses, diskMiss{
+			outIdx:  i,
+			tileID:  tid,
+			isCold:  isCold,
+			segID:   segID,
+			segOff:  segOff,
+			rawSize: tileRecordRawSize(liveCount),
+		})
+	}
+	s.cacheMu.Unlock()
+
+	// Resolve 1-leaf inline tiles outside s.cacheMu so tiles.cacheMu and
+	// mid.cacheMu are never nested.
+	for _, il := range inlineLookups {
+		h, err := mid.tileRoot(il.tileID)
+		if err != nil {
+			return err
+		}
+		if h != emptyHash {
+			var mask mask256
+			mask.set(il.localIdx)
+			out[il.outIdx] = compactTile{mask: mask, hashes: []utreexo.Hash{h}}
+		}
+	}
+
+	if len(misses) == 0 {
+		return nil
+	}
+
+	// Elevator-sort misses by (isCold, segID, segOff) for sequential I/O.
+	slices.SortFunc(misses, func(a, b diskMiss) int {
+		if a.isCold != b.isCold {
+			if !a.isCold {
+				return -1
+			}
+			return 1
+		}
+		if a.segID != b.segID {
+			if a.segID < b.segID {
+				return -1
+			}
+			return 1
+		}
+		if a.segOff < b.segOff {
+			return -1
+		}
+		if a.segOff > b.segOff {
+			return 1
+		}
+		return 0
+	})
+
+	// Coalesce nearby misses in the same segment into <= 1 MiB sequential ReadAt windows.
+	var readBuf []byte
+	for i := 0; i < len(misses); {
+		m0 := misses[i]
+		winStart := m0.segOff
+		winEnd := m0.segOff + m0.rawSize
+		j := i + 1
+		for j < len(misses) {
+			mj := misses[j]
+			if mj.isCold != m0.isCold || mj.segID != m0.segID {
+				break
+			}
+			nextEnd := mj.segOff + mj.rawSize
+			if mj.segOff > winEnd && (mj.segOff-winEnd) > prefetchMaxGap {
+				break
+			}
+			if nextEnd-winStart > prefetchMaxWindow {
+				break
+			}
+			if nextEnd > winEnd {
+				winEnd = nextEnd
+			}
+			j++
+		}
+
+		k := segKey{isCold: m0.isCold, segID: m0.segID}
+		s.cacheMu.Lock()
+		f, _, err := s.getSegFileLocked(k, false)
+		s.cacheMu.Unlock()
+		if err != nil {
+			return fmt.Errorf("prefetch open segment %+v: %w", k, err)
+		}
+
+		winLen := int(winEnd - winStart)
+		if cap(readBuf) < winLen {
+			readBuf = make([]byte, winLen)
+		} else {
+			readBuf = readBuf[:winLen]
+		}
+		if _, err := f.ReadAt(readBuf, int64(winStart)); err != nil && err != io.EOF {
+			return fmt.Errorf("prefetch read %+v@%d len=%d: %w", k, winStart, winLen, err)
+		}
+
+		s.cacheMu.Lock()
+		for p := i; p < j; p++ {
+			mp := misses[p]
+			rel := int(mp.segOff - winStart)
+			_, ct, err := decodeTileRecord(readBuf[rel:rel+int(mp.rawSize)], mp.tileID, true)
+			if err != nil {
+				s.cacheMu.Unlock()
+				return fmt.Errorf("prefetch decode tile %d in %+v@%d: %w", mp.tileID, k, mp.segOff, err)
+			}
+			out[mp.outIdx] = ct
+			// Insert into Cold LRU only; Tail Nursery is untouched.
+			s.insertColdLocked(mp.tileID, ct)
+		}
+		s.cacheMu.Unlock()
+
+		i = j
+	}
+
+	return nil
 }
 
 // rebuildSegStats reconstructs segStats from tileDir and actual on-disk segment file sizes.

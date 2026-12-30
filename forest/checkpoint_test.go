@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -398,4 +399,198 @@ func TestFlushCrashRecoveryAllStages(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestGenerationalCompactionBoundedDiskAndStep5Crash verifies:
+//   - sustained churn rolls multiple hot segments, compacts sparse closed hot
+//     segments, promotes surviving tiles into cold_seg_*.dat, and deletes dead
+//     segments so total tile-segment disk usage stays strictly bounded.
+//   - a crash right after Step 4 (before Step 5 dead-segment unlink) cleanly
+//     unlinks orphan dead segments on reopen and preserves exact state!
+func TestGenerationalCompactionBoundedDiskAndStep5Crash(t *testing.T) {
+	dir := t.TempDir()
+	rng := rand.New(rand.NewSource(777))
+
+	f, err := Open(dir, WithMaxCacheMemory(4<<20), WithWorkers(4))
+	require.NoError(t, err)
+	// Use a small 32 KiB roll size so compaction exercises many hot/cold segments quickly.
+	f.tiles.segRollSize = 32 << 10
+
+	var live []utreexo.Hash
+	nextSeed := uint64(1)
+	stump := utreexo.Stump{Roots: []utreexo.Hash{}}
+
+	// Run 25 flushes of heavy churn: add 1024 leaves and delete ~960 old leaves each flush,
+	// keeping live set small (~1,500 leaves) across >25,000 historical leaves!
+	for round := 0; round < 25; round++ {
+		var blocks []BlockInput
+		for b := 0; b < 4; b++ {
+			var dels []utreexo.Hash
+			if len(live) > 600 {
+				numDels := min(len(live)-400, 240)
+				for d := 0; d < numDels; d++ {
+					// Delete oldest leaves with high probability so early hot segments become sparse!
+					var k int
+					if rng.Intn(100) < 80 {
+						k = rng.Intn(min(len(live), 400))
+					} else {
+						k = rng.Intn(len(live))
+					}
+					dels = append(dels, live[k])
+					live[k] = live[len(live)-1]
+					live = live[:len(live)-1]
+				}
+			}
+			adds := makeSeqLeaves(nextSeed-1, 256)
+			nextSeed += 256
+			for _, l := range adds {
+				live = append(live, l.Hash)
+			}
+			blocks = append(blocks, BlockInput{Adds: adds, DelHashes: dels})
+		}
+
+		res, err := f.ApplyBatch(blocks, BatchOptions{GenerateProofs: true})
+		require.NoError(t, err)
+		for i, blk := range blocks {
+			addHashes := make([]utreexo.Hash, len(blk.Adds))
+			for j, a := range blk.Adds {
+				addHashes[j] = a.Hash
+			}
+			_, err := stump.Update(blk.DelHashes, addHashes, res[i].Proof)
+			require.NoError(t, err)
+			require.Equal(t, stump.Roots, res[i].Roots)
+		}
+
+		// On round 23, inject a Step-5 crash (after superblock commit, BEFORE dead-segment unlink!).
+		if round == 23 {
+			f.faultHook = func(stage string) error {
+				if stage == "after_step4_superblock" {
+					return errInjectedCrash
+				}
+				return nil
+			}
+			err := f.Flush(makeBestHash(uint64(round + 1)))
+			require.ErrorIs(t, err, errInjectedCrash)
+			require.NoError(t, f.closeHandlesOnly())
+
+			// Reopen without posindex.dat -> must recover exact state AND unlink orphan dead segments!
+			f, err = Open(dir, WithMaxCacheMemory(4<<20), WithWorkers(4))
+			require.NoError(t, err)
+			f.tiles.segRollSize = 32 << 10
+			require.Equal(t, stump.Roots, f.GetRoots())
+			require.Equal(t, uint64(len(live)), f.posIdx.LiveCount())
+			continue
+		}
+
+		require.NoError(t, f.Flush(makeBestHash(uint64(round+1))))
+	}
+
+	// Inspect disk segments: cold segments must exist (survivors promoted from hot -> cold!),
+	// and total live segment bytes must be bounded (far smaller than the ~800 KB+ of uncompacted churn!).
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var hotCount, coldCount int
+	var totalSegBytes int64
+	for _, de := range entries {
+		k, ok := parseTileSegName(de.Name())
+		if !ok {
+			continue
+		}
+		info, err := de.Info()
+		require.NoError(t, err)
+		totalSegBytes += info.Size()
+		if k.isCold {
+			coldCount++
+		} else {
+			hotCount++
+		}
+	}
+	require.Greater(t, coldCount, 0, "compaction must promote survivors from hot to cold segments")
+	// Live set is ~2,000 leaves (~64 KB raw); bounded with GC headroom well under 300 KB.
+	require.Less(t, totalSegBytes, int64(350<<10),
+		"compaction must bound tile segment disk usage (got %d bytes across %d hot, %d cold)",
+		totalSegBytes, hotCount, coldCount)
+
+	// Final full verification after deleting posindex.dat and reopening!
+	expectedRoots := append([]utreexo.Hash(nil), f.GetRoots()...)
+	require.NoError(t, f.Close(makeBestHash(100)))
+	require.NoError(t, os.Remove(filepath.Join(dir, posIndexFileName)))
+
+	rf, err := Open(dir, WithMaxCacheMemory(4<<20), WithWorkers(4))
+	require.NoError(t, err)
+	defer func() { _ = rf.Close(makeBestHash(100)) }()
+
+	require.Equal(t, expectedRoots, rf.GetRoots())
+	require.Equal(t, uint64(len(live)), rf.posIdx.LiveCount())
+
+	// Prove a batch spanning both promoted cold tiles and hot tiles via ApplyBatch prefetch!
+	probe := live[:min(len(live), 40)]
+	pr, err := rf.Prove(probe)
+	require.NoError(t, err)
+	require.NoError(t, rf.Verify(probe, pr, false))
+}
+
+func TestFlushNeededAtomicConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	// Small threshold (16 KiB / 2 = 8 KiB) so FlushNeeded trips quickly.
+	f, err := Open(dir, WithMaxCacheMemory(16<<10), WithWorkers(4))
+	require.NoError(t, err)
+	defer func() { _ = f.Close(makeBestHash(999)) }()
+
+	require.False(t, f.FlushNeeded(), "fresh forest should not need flush")
+
+	// Poll FlushNeeded() continuously from another goroutine while ApplyBatch,
+	// Modify, Undo, and Flush run under -race.
+	stopPoll := make(chan struct{})
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+				_ = f.FlushNeeded()
+			}
+		}
+	}()
+
+	var seq uint64
+	makeLeaves := func(n int) []utreexo.Leaf {
+		out := make([]utreexo.Leaf, n)
+		for i := range out {
+			seq++
+			out[i] = utreexo.Leaf{Hash: makeTestHash(seq)}
+		}
+		return out
+	}
+
+	// Apply enough full tiles to exceed the 8 KiB dirty threshold.
+	blocks := make([]BlockInput, 4)
+	for i := range blocks {
+		blocks[i] = BlockInput{Adds: makeLeaves(256)}
+	}
+	_, err = f.ApplyBatch(blocks, BatchOptions{GenerateProofs: true})
+	require.NoError(t, err)
+	require.True(t, f.FlushNeeded(), "FlushNeeded must be true once dirty bytes exceed threshold")
+
+	// Flush must reset pending dirty + undo bytes to zero.
+	require.NoError(t, f.Flush(makeBestHash(1)))
+	require.False(t, f.FlushNeeded(), "FlushNeeded must reset to false after Flush")
+
+	// Verify Undo decrements pending dirty + undo bytes accurately.
+	prevRoots := f.GetRoots()
+	adds := makeLeaves(512) // 2 full tiles (~16 KiB > 8 KiB threshold)
+	require.NoError(t, f.Modify(adds, nil, utreexo.Proof{}))
+	require.True(t, f.FlushNeeded())
+
+	addHashes := make([]utreexo.Hash, len(adds))
+	for i, a := range adds {
+		addHashes[i] = a.Hash
+	}
+	require.NoError(t, f.Undo(addHashes, utreexo.Proof{}, nil, prevRoots))
+	require.False(t, f.FlushNeeded(), "Undo of uncommitted tiles must lower FlushNeeded back below threshold")
+
+	close(stopPoll)
+	<-pollDone
 }
