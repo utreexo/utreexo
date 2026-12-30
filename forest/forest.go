@@ -84,6 +84,10 @@ type Forest struct {
 	stage2Tiles []subtree256
 	stage4Frags [][]proofFragment
 	stage4Order [][]fragOrder
+
+	// Bulk super-window session state.
+	bulkWinSeq   atomic.Uint64
+	bulkPosOwner *BulkSession
 }
 
 // Position packing constants: 44-bit leafPos | 19-bit addIndex | 1-bit overflow flag.
@@ -797,6 +801,79 @@ func computeFlushThreshold(maxCacheMemory int64) int64 {
 // bytes into the lock-free atomic read by FlushNeeded(). Caller must hold f.mu.Lock().
 func (f *Forest) syncFlushPendingBytesLocked() {
 	f.flushPendingBytes.Store(f.tiles.dirtyBytes + f.undo.pendingBytes + f.mid.dirtyBytes(f.numLeaves>>chunkRows))
+}
+
+// rebuildPosIndexFromStateLocked rebuilds f.posIdx from the currently committed
+// tiles, tailTile, and blockPrefix. Used only to roll back posIdx on a
+// bulk-window error/abort so Forest remains completely unchanged on failure.
+func (f *Forest) rebuildPosIndexFromStateLocked() error {
+	f.posIdx.Clear()
+	numFullTiles := f.numLeaves >> tileRows
+	insertCompactTile := func(tid uint64, ct compactTile) error {
+		pos := 0
+		for w := 0; w < 4; w++ {
+			word := ct.mask[w]
+			for word != 0 {
+				b := bits.TrailingZeros64(word)
+				local := uint8(w*64 + b)
+				lp := (tid << tileRows) | uint64(local)
+				addIdx, err := deriveAddIndex(f.blockPrefix, lp)
+				if err != nil {
+					return err
+				}
+				if err := f.posIdx.Insert(ct.hashes[pos], packPosAddIndex(lp, addIdx), f.readLeafHashLocked); err != nil {
+					return err
+				}
+				pos++
+				word &= word - 1
+			}
+		}
+		return nil
+	}
+	if f.tiles.isMemoryOnly() {
+		for tid, ct := range f.tiles.dirty {
+			if tid >= numFullTiles || ct.mask.isEmpty() {
+				continue
+			}
+			if err := insertCompactTile(tid, ct); err != nil {
+				return err
+			}
+		}
+	} else {
+		for tid := uint64(0); tid < numFullTiles; tid++ {
+			ct, ok, err := f.tiles.get(tid, &f.mid)
+			if err != nil {
+				return err
+			}
+			if !ok || ct.mask.isEmpty() {
+				continue
+			}
+			if err := insertCompactTile(tid, ct); err != nil {
+				return err
+			}
+		}
+	}
+	tailRem := f.numLeaves & (tileLeaves - 1)
+	if tailRem != 0 && !f.tailTile.isEmpty() {
+		base := numFullTiles << tileRows
+		for w := 0; w < 4; w++ {
+			word := f.tailTile.m0[w]
+			for word != 0 {
+				b := bits.TrailingZeros64(word)
+				local := uint8(w*64 + b)
+				lp := base | uint64(local)
+				addIdx, err := deriveAddIndex(f.blockPrefix, lp)
+				if err != nil {
+					return err
+				}
+				if err := f.posIdx.Insert(f.tailTile.leafHash(local), packPosAddIndex(lp, addIdx), f.readLeafHashLocked); err != nil {
+					return err
+				}
+				word &= word - 1
+			}
+		}
+	}
+	return nil
 }
 
 func (f *Forest) modifyLocked(adds []utreexo.Leaf, delHashes []utreexo.Hash, recordUndo bool) ([]int32, error) {

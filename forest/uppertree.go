@@ -296,6 +296,77 @@ func (m *midTree) getChunk(c uint64) (*subtree256, error) {
 	return ch, nil
 }
 
+// loadChunkInto copies chunk c into dst without mutating the LRU cache (used by
+// BulkWindow Pass 2 workers so linear IBD scans don't thrash the LRU).
+// Returns (true, nil) if chunk c is non-empty, (false, nil) if empty.
+func (m *midTree) loadChunkInto(c uint64, dst *subtree256) (bool, error) {
+	if ch, ok := m.dirty[c]; ok {
+		if ch == nil {
+			return false, nil
+		}
+		*dst = *ch
+		return true, nil
+	}
+	if m.hasTailChunk && c == m.tailChunkID {
+		if m.tailChunk == nil {
+			return false, nil
+		}
+		*dst = *m.tailChunk
+		return true, nil
+	}
+	if m.dbpath == "" {
+		return false, nil
+	}
+
+	m.cacheMu.Lock()
+	if el, ok := m.cleanMap[c]; ok {
+		*dst = *el.Value.(*cachedMidChunk).ch
+		m.cacheMu.Unlock()
+		return true, nil
+	}
+	if lt, ok := m.inlineTile[c]; ok {
+		m.cacheMu.Unlock()
+		dst.reset()
+		dst.setLeaf(lt, m.top.levels[0][c])
+		dst.rebuildAll()
+		return true, nil
+	}
+	startTile := c << tileRows
+	if startTile >= m.validRow8Len {
+		m.cacheMu.Unlock()
+		return false, nil
+	}
+	endTile := min(startTile+tileLeaves, m.validRow8Len)
+	rf, err := m.openRow8FileLocked()
+	m.cacheMu.Unlock()
+	if err != nil {
+		return false, fmt.Errorf("open %s for chunk %d: %w", row8RootsFileName, c, err)
+	}
+
+	nTiles := int(endTile - startTile)
+	var raw [tileLeaves * 32]byte
+	buf := raw[:nTiles*32]
+	if _, err := rf.ReadAt(buf, int64(startTile)*32); err != nil {
+		return false, fmt.Errorf("read %s chunk %d: %w", row8RootsFileName, c, err)
+	}
+
+	dst.reset()
+	hasAny := false
+	for i := 0; i < nTiles; i++ {
+		off := i * 32
+		h := *(*utreexo.Hash)(buf[off : off+32])
+		if h != emptyHash {
+			dst.setLeaf(uint8(i), h)
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return false, nil
+	}
+	dst.rebuildAll()
+	return true, nil
+}
+
 // getOrPromoteDirty ensures chunk c is resident and mutable in m.dirty.
 // Caller must hold f.mu.Lock(). If allocIfEmpty is false and chunk c is empty,
 // returns (nil, nil) without allocating.
@@ -408,6 +479,25 @@ func (m *midTree) markDirtyEmpty(c uint64) {
 		return
 	}
 	delete(m.dirty, c)
+}
+
+// putDirty installs ch as the uncommitted state of chunk c (taking ownership of ch).
+// Caller must hold f.mu.Lock().
+func (m *midTree) putDirty(c uint64, ch *subtree256) {
+	if ch == nil || ch.isEmpty() {
+		m.markDirtyEmpty(c)
+		return
+	}
+	if m.hasTailChunk && c == m.tailChunkID {
+		m.tailChunk = nil
+		m.hasTailChunk = false
+	}
+	if m.dbpath != "" {
+		m.cacheMu.Lock()
+		m.removeCleanAndInlineLocked(c)
+		m.cacheMu.Unlock()
+	}
+	m.dirty[c] = ch
 }
 
 // setTileRoot updates tileID's row-8 root in its Tier-1 chunk and returns the
@@ -848,6 +938,23 @@ type topTree struct {
 	nonEmpty  [48][]uint64       // 1 bit per node at forest row 16+l
 }
 
+// clone returns an independent deep copy of t so Pass 3 can advance a working
+// topTree without mutating Forest.top until the window commits atomically.
+func (t *topTree) clone() topTree {
+	out := topTree{numChunks: t.numChunks}
+	for l := 0; l < 48; l++ {
+		if len(t.levels[l]) > 0 {
+			out.levels[l] = make([]utreexo.Hash, len(t.levels[l]))
+			copy(out.levels[l], t.levels[l])
+		}
+		if len(t.nonEmpty[l]) > 0 {
+			out.nonEmpty[l] = make([]uint64, len(t.nonEmpty[l]))
+			copy(out.nonEmpty[l], t.nonEmpty[l])
+		}
+	}
+	return out
+}
+
 func (t *topTree) isLive(level uint8, idx uint64) bool {
 	if idx >= (t.numChunks >> level) {
 		return false
@@ -976,6 +1083,113 @@ func (t *topTree) updateChunk(c uint64, root utreexo.Hash) {
 		}
 		idx >>= 1
 	}
+}
+
+// updateChunksBatch updates all non-append chunk events in evs (sorted in
+// strictly ascending chunkID order, all < t.numChunks) bottom-up level by
+// level, deduplicating shared ancestors and batching independent sibling pairs
+// into multi-buffer SIMD SHA-512/256.
+func (t *topTree) updateChunksBatch(
+	evs []bulkT2Event,
+	dirtyCur, dirtyNext, hashParents *[]uint64,
+) {
+	cur := (*dirtyCur)[:0]
+	for _, ev := range evs {
+		if !ev.hasUpdate || ev.isAppend {
+			continue
+		}
+		cid := ev.chunkID
+		t.levels[0][cid] = ev.newRoot
+		t.setBit(0, cid, ev.newRoot != emptyHash)
+		cur = append(cur, cid)
+	}
+	if len(cur) == 0 {
+		*dirtyCur = cur
+		return
+	}
+	if len(cur) == 1 {
+		// Single chunk update: walk straight up without slice overhead.
+		idx := cur[0]
+		curHash := t.levels[0][idx]
+		curLive := curHash != emptyHash
+		for l := uint8(0); ; l++ {
+			sib := idx ^ 1
+			if sib >= (t.numChunks >> l) {
+				break
+			}
+			sibLive := t.isLive(l, sib)
+			if curLive && sibLive {
+				if idx&1 == 0 {
+					curHash = parentHashNonEmpty(curHash, t.levels[l][sib])
+				} else {
+					curHash = parentHashNonEmpty(t.levels[l][sib], curHash)
+				}
+				curLive = true
+			} else if sibLive {
+				curHash = t.levels[l][sib]
+				curLive = true
+			} else if !curLive {
+				curHash = emptyHash
+			}
+			idx >>= 1
+			t.levels[l+1][idx] = curHash
+			t.setBit(l+1, idx, curLive)
+		}
+		*dirtyCur = cur[:0]
+		return
+	}
+
+	next := (*dirtyNext)[:0]
+	hp := (*hashParents)[:0]
+
+	for l := uint8(0); len(cur) > 0; l++ {
+		levelLen := t.numChunks >> l
+		next = next[:0]
+		hp = hp[:0]
+
+		hasPrev := false
+		var prevP uint64
+		for _, idx := range cur {
+			if (idx ^ 1) >= levelLen {
+				// Reached Tier-2 root at level l.
+				continue
+			}
+			p := idx >> 1
+			if hasPrev && p == prevP {
+				continue
+			}
+			hasPrev = true
+			prevP = p
+
+			lIdx := p << 1
+			rIdx := lIdx | 1
+			lLive := t.isLive(l, lIdx)
+			rLive := t.isLive(l, rIdx)
+			if lLive && rLive {
+				hp = append(hp, p)
+				t.setBit(l+1, p, true)
+			} else if lLive {
+				t.levels[l+1][p] = t.levels[l][lIdx]
+				t.setBit(l+1, p, true)
+			} else if rLive {
+				t.levels[l+1][p] = t.levels[l][rIdx]
+				t.setBit(l+1, p, true)
+			} else {
+				t.levels[l+1][p] = emptyHash
+				t.setBit(l+1, p, false)
+			}
+			next = append(next, p)
+		}
+
+		if len(hp) > 0 {
+			parentHashBatchLevels(t.levels[l], t.levels[l+1], hp)
+		}
+		cur, next = next, cur[:0]
+	}
+
+	*dirtyCur = cur[:0]
+	*dirtyNext = next[:0]
+	*hashParents = hp[:0]
 }
 
 // truncate shrinks Tier 2 to newNumChunks (<= t.numChunks), used by Undo.

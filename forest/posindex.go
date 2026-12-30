@@ -309,6 +309,55 @@ func (s *posShard) deleteKey(h utreexo.Hash, expectedPos uint64, readLeaf leafRe
 	}
 }
 
+// pop looks up h in the shard and removes it in a single probe pass, returning
+// its packed (addIndex | leafPos) value. Used by BulkSession Pass 1 where full
+// 256-bit delHash verification is deferred to Pass 2.
+func (s *posShard) pop(h utreexo.Hash) (packed uint64, found bool) {
+	slots := s.slots
+	mask := uint64(len(slots)) - 1
+	tag := hashTag(h)
+	idx := tag & mask
+	dist := uint64(0)
+
+	for {
+		slot := slots[idx]
+		if slot.tag == 0 {
+			return 0, false
+		}
+		if slot.tag == tag {
+			if slot.val&overflowFlagBit != 0 {
+				v, ok := s.overflow[h]
+				if !ok {
+					return 0, false
+				}
+				delete(s.overflow, h)
+				s.liveEntries--
+				rem := (slot.val &^ overflowFlagBit) - 1
+				if rem > 0 {
+					slots[idx].val = overflowFlagBit | rem
+					return v, true
+				}
+				if len(s.overflow) == 0 {
+					s.overflow = nil
+				}
+				s.backwardShiftDelete(idx)
+				return v, true
+			}
+
+			v := slot.val
+			s.liveEntries--
+			s.backwardShiftDelete(idx)
+			return v, true
+		}
+		sDist := (idx - (slot.tag & mask)) & mask
+		if sDist < dist {
+			return 0, false
+		}
+		idx = (idx + 1) & mask
+		dist++
+	}
+}
+
 // posIndex is a 256-sharded live-UTXO-only Robin Hood position index.
 // Shards are partitioned by hash[0], allowing lock-free parallel sharded batch
 // passes and L3-resident per-shard access (~13.2 MB/shard at 180M live UTXOs).
