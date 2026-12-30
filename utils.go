@@ -10,8 +10,10 @@ import (
 	"sort"
 )
 
-// parentHash returns the hash of the left and right hashes passed in.
-func parentHash(l, r Hash) Hash {
+// ParentHash returns the hash of the left and right hashes passed in.
+// If either hash is empty, the non-empty sibling hash is returned directly
+// (matching Utreexo move-up semantics).
+func ParentHash(l, r Hash) Hash {
 	if l == empty {
 		return r
 	}
@@ -23,6 +25,11 @@ func parentHash(l, r Hash) Hash {
 	copy(buf[:32], l[:])
 	copy(buf[32:], r[:])
 	return sha512.Sum512_256(buf[:])
+}
+
+// parentHash returns the hash of the left and right hashes passed in.
+func parentHash(l, r Hash) Hash {
+	return ParentHash(l, r)
 }
 
 // LeftChild gives you the position of the left child. The least significant
@@ -478,8 +485,8 @@ func maxPositionAtRow(row, forestRows uint8, numLeaves uint64) (uint64, error) {
 	return max, nil
 }
 
-// translatePos returns what the given position would be in the to total rows.
-func translatePos(pos uint64, fromTotalRow, toTotalRow uint8) uint64 {
+// TranslatePos returns what the given position would be in the target total rows space.
+func TranslatePos(pos uint64, fromTotalRow, toTotalRow uint8) uint64 {
 	row := DetectRow(pos, fromTotalRow)
 	if row == 0 {
 		return pos
@@ -488,15 +495,26 @@ func translatePos(pos uint64, fromTotalRow, toTotalRow uint8) uint64 {
 	return offset + startPositionAtRow(row, toTotalRow)
 }
 
-// translatePositions allocates and returns what the given slice off position would be in
-// the to total rows.
-func translatePositions(positions []uint64, fromTotalRow, toTotalRow uint8) []uint64 {
+// TranslatePositions allocates and returns what the given slice of positions
+// would be in the target total rows space.
+func TranslatePositions(positions []uint64, fromTotalRow, toTotalRow uint8) []uint64 {
 	targets := make([]uint64, len(positions))
 	for i := range positions {
-		targets[i] = translatePos(positions[i], fromTotalRow, toTotalRow)
+		targets[i] = TranslatePos(positions[i], fromTotalRow, toTotalRow)
 	}
 
 	return targets
+}
+
+// translatePos returns what the given position would be in the to total rows.
+func translatePos(pos uint64, fromTotalRow, toTotalRow uint8) uint64 {
+	return TranslatePos(pos, fromTotalRow, toTotalRow)
+}
+
+// translatePositions allocates and returns what the given slice off position would be in
+// the to total rows.
+func translatePositions(positions []uint64, fromTotalRow, toTotalRow uint8) []uint64 {
+	return TranslatePositions(positions, fromTotalRow, toTotalRow)
 }
 
 // deTwin goes through the list of sorted deletions and finds the parent deletions.
