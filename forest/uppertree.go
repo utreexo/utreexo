@@ -135,6 +135,16 @@ func (m *midTree) openRow8FileLocked() (*os.File, error) {
 	return f, nil
 }
 
+func (m *midTree) hasEvictions() bool {
+	if m.dbpath == "" {
+		return false
+	}
+	m.cacheMu.Lock()
+	ev := m.evictedAny
+	m.cacheMu.Unlock()
+	return ev
+}
+
 // dirtyBytes returns the RAM footprint of uncommitted non-tail dirty chunks.
 // Excludes the active partial tail chunk (>= numFullChunks) so single-chunk
 // uncommitted updates don't skew FlushNeeded thresholds.
